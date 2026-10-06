@@ -63,7 +63,8 @@ The config-size problem is solved (`include:`, shipped in 0.3.0) and outbound
 alerting is in (Teams, 0.3.0–0.3.3). Audit history is now in the candidate.
 Shared run admission is implemented across manual, task-only, retry and queued
 triggers. Native PostgreSQL and Windows compatibility pass locally; the immediate
-release priority is Linux and remote compatibility CI sign-off.
+release priority is finishing remote compatibility/PostgreSQL CI. Linux Python
+3.10 and 3.11 have passed; Windows jobs await an infrastructure-owned runner.
 Audit transaction hardening and named credentials remain follow-up work.
 
 ### Run admission — implemented; release CI sign-off pending
@@ -71,8 +72,9 @@ Audit transaction hardening and named credentials remain follow-up work.
 Atomic run creation now enforces capacity across launch paths and shared-store
 owners. Direct requests reject excess work; queued triggers fill the configured
 limit and preserve excess work. `python -m tools.check_run_admission` now passes
-and remains a publishing gate. Real PostgreSQL race and compatibility CI results
-are still required before release approval or broader pools/workers.
+and remains a publishing gate. Native PostgreSQL race tests pass; remote
+PostgreSQL and full compatibility CI results are still required before release
+approval or broader pools/workers.
 
 ### Split `piply.yaml` across files — **shipped in 0.3.0**
 

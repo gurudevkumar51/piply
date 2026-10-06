@@ -8,20 +8,36 @@ is authorized. Protected branches remain untouched.
 
 ## Release Blockers
 
-1. **Linux and remote CI sign-off is incomplete.** Windows Python 3.10-3.14
+1. **Remote CI sign-off is incomplete.** Windows Python 3.10-3.14
    and native PostgreSQL 16 are now tested locally. Docker Desktop startup
    timed out and its engine is still unavailable, so local Linux testing is
    not possible. The authorized review branch runs validation only; the real
    Gitea compatibility/PostgreSQL jobs must pass. Configuration is not evidence.
+2. **No Windows CI runner is registered.** Repository and user runner lists
+   are empty; organization and instance inventories list only the online Linux
+   runner `medrcm-ubuntu26-runner`. Five Windows jobs are unassigned. The owner
+   chose an existing Windows CI host, but cannot identify its address/service.
+   An infrastructure owner must supply a trusted host and start/register its
+   runner. This laptop is not authorized as the fallback, and local Windows
+   results do not replace the requested Windows CI sign-off. See the
+   [Windows runner handoff](RUNBOOK.md#windows-ci-runner-handoff).
 
 Push authentication was resolved after the owner refreshed saved Git access.
-The authorized review branch is now on Gitea at `5df5201` (candidate code commit
-`0377680` plus status docs), and [validation run 656](https://forge.medrcmwf.com/Medrcm-Technology/Piply/actions/runs/656)
-has a failed Linux 3.10 job: 378 passed, 25 skipped, one priority-order test
-failed because it asserted serial log ordering while three workers ran in
-parallel. The fixture now uses one slot; a new parallel-contention regression
-checks priority admission in initial and subsequent rounds. A corrected CI
-rerun is required. No publishing workflow was triggered. The configured origin
+The current validation head is `20e6f7b` on the authorized review branch, with
+[validation run 657](https://forge.medrcmwf.com/Medrcm-Technology/Piply/actions/runs/657).
+At 2026-10-06 09:09 UTC, Linux Python 3.10.22 and 3.11.17 had passed: each
+passed 380 tests with 25 PostgreSQL skips and one test-client warning, in
+323.96 and 306.64 seconds respectively. Linux 3.12 was running; Linux 3.13-3.14,
+Windows 3.10-3.14 and PostgreSQL were queued. Both completed Linux jobs also
+passed OS/interpreter identity and lint/format checks. Two successful matrix
+entries are not the whole release gate.
+
+Superseded [run 656](https://forge.medrcmwf.com/Medrcm-Technology/Piply/actions/runs/656)
+failed Linux priority fixtures because they asserted serial start-log ordering
+with parallel workers. Those fixtures now use one slot; a new controlled
+parallel-contention regression checks admission in initial and subsequent
+rounds. Run 657 is the corrected validation, not a waived failure.
+No publishing workflow was triggered. The configured origin
 also mirrored this review branch to GitHub; further pushes use the explicit
 Gitea URL only. Mirror-branch cleanup is subject to the owner's decision.
 
@@ -55,7 +71,9 @@ required to verify service-container and runner integration.
 | Browser desktop/mobile | Installed-wheel pipelines, pipeline/run graphs, upcoming schedules, pause/resume, audit filtering and mobile containment passed; no browser warnings/errors captured |
 | PostgreSQL integration | 25 passed on native PostgreSQL 16.15, psycopg 3.3.6, Windows Conda Python 3.13.16; 195.26 seconds; no skips; dedicated password-protected cluster/database |
 | Latest CI/static guards | 22 release/documentation checks passed on each Python 3.10-3.14 environment; validation-only branch trigger, publication isolation, PostgreSQL reset opt-in and compatible Ubuntu runner image covered |
-| Linux | Not executed locally; actual Gitea matrix/service-container verification required |
+| Linux Python 3.10 CI | Run 657, head `20e6f7b`: 380 passed, 25 PostgreSQL skips, 1 test-client warning; 323.96 seconds; OS/interpreter and lint checks passed |
+| Linux Python 3.11 CI | Run 657, head `20e6f7b`: 380 passed, 25 PostgreSQL skips, 1 test-client warning; 306.64 seconds; OS/interpreter and lint checks passed |
+| Remaining remote CI | Linux 3.12-3.14 and PostgreSQL not yet signed off; all five Windows jobs await a real Windows runner |
 | Live SMTP, Teams, SSH/SFTP and non-SQLite sensor databases | No external credentials/services used; covered by local/mocked tests where present |
 
 Full tests cover config/includes/templates/entities, runtime inputs and replay,

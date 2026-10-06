@@ -8,8 +8,10 @@ blockers. Published installation instructions below install the latest
 approved version, not this candidate.
 
 Windows Python 3.10-3.14 and native PostgreSQL parity checks now pass locally.
-Linux and remote review CI remain release gates; `codex/` review-branch pushes
-validate without publishing. Do not push staging merely to test the candidate.
+Linux Python 3.10 and 3.11 review CI also passes; the remaining remote matrix and
+PostgreSQL job are still release gates. Windows CI awaits a trusted runner.
+`codex/` review-branch pushes validate without publishing. Do not push staging
+merely to test the candidate.
 
 It stays small on purpose:
 

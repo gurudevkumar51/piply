@@ -7,12 +7,16 @@ is implemented and its local gate passes; other planned features are not all
 prerequisites for this patch release. Existing verification sections below are
 historical batch records, not substitutes for release sign-off.
 
-The tested candidate is committed as `0377680` on the authorized review branch.
-After the owner refreshed saved Git access, commit `5df5201` was pushed for
-Gitea validation run 656. CI is in progress, not yet release sign-off. The
-first Linux job exposed an invalid serial-log-order assertion in a parallel
-priority fixture. Single-slot ordering and true parallel slot contention are
-now tested separately; a corrected remote rerun is required. The
+The corrected candidate is committed as `20e6f7b` on the authorized review
+branch and runs Gitea validation 657. Linux Python 3.10 and 3.11 each passed 380 tests with
+25 PostgreSQL skips; remaining Linux and remote PostgreSQL checks are pending.
+Run 656 is superseded after correcting invalid serial-log-order assertions in
+parallel priority fixtures. Single-slot ordering and true parallel slot
+contention are now tested separately. All five Windows jobs await a runner:
+all visible inventories list only one Linux runner. The owner chose an existing
+Windows host but cannot identify it; an infrastructure owner must provide a
+trusted host/service. Local Windows results are not the requested CI substitute.
+See the [Windows runner handoff](RUNBOOK.md#windows-ci-runner-handoff). The
 configured origin also mirrored the review branch to GitHub; subsequent pushes
 use the explicit Gitea URL. Do not merge, push staging, or publish without approval.
 
@@ -35,7 +39,7 @@ until their behavior and tests have been verified.
 | P0.3 Run-page clarity | Complete | Attention summary and retry action above graph; live completion controls; refresh recovery; mobile Runs overflow fixed. |
 | P1.1 Audit log | Complete | Persisted history; account/CLI/system actors; admin UI/API and local CLI; retention/migration; access, pagination and secret-handling regression tests. |
 | P1.2 Session/token management | Partially implemented | Password-bound cookies added; named account tokens and individual session controls pending. |
-| P1.3 Run concurrency enforcement | Implemented; CI sign-off pending | Atomic run/task reservation; shared manual/task/retry/queue capacity; 34 admission guards; four-path gate passes. Real PostgreSQL and full compatibility CI remain required. |
+| P1.3 Run concurrency enforcement | Implemented; CI sign-off pending | Atomic run/task reservation; shared manual/task/retry/queue capacity; 34 admission guards; four-path gate and 25 native PostgreSQL tests pass. Full remote compatibility/PostgreSQL CI remains required. |
 | P1.4 Audit transaction hardening | Pending | Changes and audit appends use separate transactions; a crash/storage failure can leave a gap. Documented in `docs/AUDIT.md`. |
 | P2.1 Task retry | Pending | Automatic retries inside a task slot. Existing run resume bug fixed for cancelled/timed-out tasks. |
 | P2.2 SLA warnings | Pending | Config, warnings, metrics, notifications. |

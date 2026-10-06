@@ -13,9 +13,17 @@ or overwrite new user work. A clean review commit is not a publishing approval.
 Release status: **HOLD v0.3.4**. See `docs/RELEASE_CHECK.md` for evidence and
 `docs/BACKLOG.md` for acceptance criteria. P1.3 run admission is implemented and
 its local gate passes. Native PostgreSQL and Windows Python 3.10-3.14 now pass;
-Linux and the authorized review-branch CI matrix still need sign-off.
-Candidate review commit: `0377680`. Refreshed Git access allowed review head
-`5df5201` to start Gitea validation run 656; it is not yet release sign-off.
+The authorized review-branch CI matrix still needs sign-off. Corrected head
+`20e6f7b` started Gitea run 657; Linux Python 3.10 and 3.11 each passed 380 tests with 25
+PostgreSQL skips. Remaining Linux versions and remote PostgreSQL are pending.
+Run 656 is superseded after correcting parallel priority test assumptions.
+All visible runner scopes contain only one Linux runner; Windows jobs have no
+assigned runner. The owner selected an existing Windows host but cannot identify
+it. Request a trusted host/service from the infrastructure owner; do not register
+this laptop or substitute local Windows tests. The runbook contains the handoff.
+An owner-approved 30-minute read-only CI check is active in this chat. It may
+read status and notify about changes; it must not edit docs, commit, push,
+provision runners, rerun/cancel jobs, merge, or publish.
 Use the explicit Gitea URL for further pushes: origin has a GitHub push mirror.
 
 ## Project identity
