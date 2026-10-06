@@ -772,6 +772,11 @@ tasks:
 Controls which *runnable* task the scheduler picks first. Dependency order
 always wins: a high-priority task still waits for its dependencies.
 
+Priority selects ready tasks for available slots in each scheduling round.
+It does not serialize workers or guarantee start-log/completion order when
+multiple selected tasks run concurrently. Set `max_parallel_tasks: 1` or use
+dependencies for strict execution order.
+
 | Form | Value |
 | --- | --- |
 | `priority: 5` | explicit integer, higher runs first |

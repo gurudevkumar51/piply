@@ -7,10 +7,14 @@ is implemented and its local gate passes; other planned features are not all
 prerequisites for this patch release. Existing verification sections below are
 historical batch records, not substitutes for release sign-off.
 
-The tested candidate is committed locally as `0377680` on the authorized review
-branch. Its push was rejected by Gitea authentication; CI has not started. The
-owner must refresh the saved Git credential with repository-write permission.
-Do not disable auth, push staging, or publish locally to work around this.
+The tested candidate is committed as `0377680` on the authorized review branch.
+After the owner refreshed saved Git access, commit `5df5201` was pushed for
+Gitea validation run 656. CI is in progress, not yet release sign-off. The
+first Linux job exposed an invalid serial-log-order assertion in a parallel
+priority fixture. Single-slot ordering and true parallel slot contention are
+now tested separately; a corrected remote rerun is required. The
+configured origin also mirrored the review branch to GitHub; subsequent pushes
+use the explicit Gitea URL. Do not merge, push staging, or publish without approval.
 
 This backlog consolidates the current open work after reviewing the codebase,
 documentation, roadmap, future-features notes, and the requirement files.

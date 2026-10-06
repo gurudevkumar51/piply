@@ -14,8 +14,9 @@ Release status: **HOLD v0.3.4**. See `docs/RELEASE_CHECK.md` for evidence and
 `docs/BACKLOG.md` for acceptance criteria. P1.3 run admission is implemented and
 its local gate passes. Native PostgreSQL and Windows Python 3.10-3.14 now pass;
 Linux and the authorized review-branch CI matrix still need sign-off.
-Candidate review commit: `0377680`. Push authentication currently blocks remote
-CI; the owner has been asked to refresh saved Git access outside chat.
+Candidate review commit: `0377680`. Refreshed Git access allowed review head
+`5df5201` to start Gitea validation run 656; it is not yet release sign-off.
+Use the explicit Gitea URL for further pushes: origin has a GitHub push mirror.
 
 ## Project identity
 

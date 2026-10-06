@@ -82,6 +82,11 @@ A cycle is a load error naming the task it was found at.
 `priority` orders tasks that are otherwise ready at the same time — a number, a
 named level (`high`), or star shorthand (`***`).
 
+Priority chooses admission when execution slots are limited; it is not a
+completion order or strict timestamp order for concurrent workers. If several
+slots are free, selected tasks may start/log in either order. Use one slot or
+explicit dependencies when a strict execution order is required.
+
 ---
 
 ## 3. When a task fails

@@ -248,6 +248,11 @@ readiness is the outer filter, so priority can reorder peers but never violate
 the DAG. Ties fall back to declaration order, which keeps unprioritised
 pipelines behaving exactly as they did before priority existed.
 
+Priority is an admission rule for each free-slot round, not a promise about
+wall-clock start-log or completion order among concurrently admitted workers.
+Tests cover strict single-slot ordering and contended parallel slots, including
+a high-priority dependent becoming ready ahead of a lower-priority peer.
+
 The parallel path also tracks `available_slots` so `max_parallel_tasks` is
 respected across scheduling rounds rather than only within one.
 

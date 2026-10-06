@@ -8,18 +8,22 @@ is authorized. Protected branches remain untouched.
 
 ## Release Blockers
 
-1. **Review-branch push authentication is blocked.** Candidate commit `0377680`
-   is prepared locally on `codex/release-v0.3.4-validation`. Gitea rejected the
-   push; afterward Git had no usable cached credential. Read-only API access
-   worked before the failed push, but no remote validation run has started.
-   The owner must refresh Git access with repository-write permission outside
-   chat. Do not send passwords/tokens in messages or relax authentication.
-
-2. **Linux and remote CI sign-off is incomplete.** Windows Python 3.10-3.14
+1. **Linux and remote CI sign-off is incomplete.** Windows Python 3.10-3.14
    and native PostgreSQL 16 are now tested locally. Docker Desktop startup
    timed out and its engine is still unavailable, so local Linux testing is
    not possible. The authorized review branch runs validation only; the real
    Gitea compatibility/PostgreSQL jobs must pass. Configuration is not evidence.
+
+Push authentication was resolved after the owner refreshed saved Git access.
+The authorized review branch is now on Gitea at `5df5201` (candidate code commit
+`0377680` plus status docs), and [validation run 656](https://forge.medrcmwf.com/Medrcm-Technology/Piply/actions/runs/656)
+has a failed Linux 3.10 job: 378 passed, 25 skipped, one priority-order test
+failed because it asserted serial log ordering while three workers ran in
+parallel. The fixture now uses one slot; a new parallel-contention regression
+checks priority admission in initial and subsequent rounds. A corrected CI
+rerun is required. No publishing workflow was triggered. The configured origin
+also mirrored this review branch to GitHub; further pushes use the explicit
+Gitea URL only. Mirror-branch cleanup is subject to the owner's decision.
 
 P1.3's initial four-path failure is corrected locally. The unchanged
 `tools/check_run_admission.py` now admits one active run for limit-one direct

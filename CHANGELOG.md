@@ -46,6 +46,9 @@ for evidence and checks still requiring real PostgreSQL/compatibility CI.
   control instead of hiding them under the generic `dist/` rule.
 - PostgreSQL CI uses a Node-enabled Ubuntu Actions container matching the
   setup-python build manifest rather than an unsupported Debian base.
+- Priority tests distinguish single-slot ordering from parallel admission;
+  worker log order is not used as proof of scheduler ordering. Parallel slot
+  contention is checked across scheduling rounds.
 - Browser error banners escape error messages and source locations, including
   failures reported before the document body exists.
 - SQLite backup and restore close their destination connections explicitly.
