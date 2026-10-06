@@ -1,5 +1,10 @@
 # Piply Runtime Lifecycles
 
+v0.3.4 introduces a persisted task-start pause gate, not a new terminal run
+status. Audit events describe accepted actions, while run/task records describe
+execution outcomes. Admission limits still need hardening before release; see
+the [release assessment](RELEASE_CHECK.md).
+
 How work enters the system, how it executes, and what happens when something
 stops unexpectedly.
 
@@ -45,7 +50,8 @@ tick()  every PIPLY_SCHEDULER_POLL_INTERVAL_SECONDS
   +-- write heartbeat
   +-- reconcile stale runs
   +-- reload config if the file changed on disk
-  +-- enqueue_due_schedules()   # backfills every missed slot
+  +-- enqueue_due_schedules()   # backfills slots missed while down,
+  |                              # but never those skipped by a pause
   +-- poll_sensors()            # records health per sensor
   +-- drain_trigger_queue()     # dispatch due triggers in order
   |
@@ -159,6 +165,24 @@ finish_run(status)
   +-- failure  -> apply the retry policy
   +-- timeout  -> mark unfinished tasks timed_out
 ```
+
+### Pausing task starts
+
+`set_run_paused()` persists a `paused` flag on an active run. The run remains
+`queued` or `running`; UI status labels show `paused` while the gate is closed.
+This keeps heartbeat, queued-dispatch blocking, timeout, and recovery behavior
+active. Run pause does not pause the pipeline schedule.
+
+Sequential execution waits before selecting another task. Parallel execution
+continues collecting active task results while holding new submissions. Each
+task also claims its queued row atomically only when the run's gate is open,
+so work submitted just before a pause cannot begin afterwards. Resume opens
+the same gate and continues the same run. Cancel, persisted cancellation from
+another process, and shutdown release the wait. A pause on the last active
+task does not prevent the run from finishing once all tasks are done.
+
+Pipeline timeout remains wall-clock time, including time spent paused. A server
+restart uses normal interrupted-run recovery; it does not revive a lost worker.
 
 ### Terminal statuses
 
@@ -310,11 +334,16 @@ Two modes, available automatically via the pipeline `retry` policy and manually
 from the UI, API, and CLI.
 
 ```text
-startover                       resume
----------                       ------
-re-run every task               reuse successful tasks from the source run
-                                re-run the failed task and everything after it
+resume (default)                startover
+----------------                ---------
+reuse successful tasks          re-run every task, including the ones
+re-run the failed task          that already succeeded
+  and everything after it
 ```
+
+`resume` is the default because re-running a task that already succeeded costs
+time and repeats whatever it wrote. Choose `startover` when a partial run must
+be discarded before retrying.
 
 ```text
 run fails
