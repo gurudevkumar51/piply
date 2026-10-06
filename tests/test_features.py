@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +14,7 @@ from piply.api.app import create_app
 from piply.core.loader import ConfigError, load_project
 from piply.core.models import SensorDefinition
 from piply.core.service import PipelineService
+from piply.engine.task_runner import TaskExecutionResult, TaskRunner
 from piply.settings import SettingsError, load_settings
 
 
@@ -28,7 +30,7 @@ def _write(tmp_path: Path, body: str, *, files: dict[str, str] | None = None) ->
 
 
 def test_priority_orders_independent_tasks(tmp_path: Path) -> None:
-    """Higher-priority tasks run first when nothing forces an order."""
+    """The highest-priority ready task gets the sole execution slot."""
     config_path = _write(
         tmp_path,
         "\n".join(
@@ -38,6 +40,7 @@ def test_priority_orders_independent_tasks(tmp_path: Path) -> None:
                 "workspace: workspace",
                 "pipelines:",
                 "  flow:",
+                "    max_parallel_tasks: 1",
                 "    tasks:",
                 "      low:",
                 "        type: cli",
@@ -77,6 +80,7 @@ def test_star_suffix_task_ids_set_priority(tmp_path: Path) -> None:
                 "workspace: workspace",
                 "pipelines:",
                 "  flow:",
+                "    max_parallel_tasks: 1",
                 "    tasks:",
                 "      extract***:",
                 "        type: cli",
@@ -108,6 +112,56 @@ def test_star_suffix_task_ids_set_priority(tmp_path: Path) -> None:
 
     assert record.status == "success"
     assert ordered == ["extract", "transform", "validate"]
+
+
+def test_parallel_priority_controls_slots_in_each_round(tmp_path: Path, monkeypatch) -> None:
+    """Priority selects admission, not the wall-clock order of concurrent logs."""
+    config = _write(
+        tmp_path,
+        """version: '1'
+workspace: workspace
+pipelines:
+  flow:
+    max_parallel_tasks: 2
+    tasks:
+      low: {type: cli, command: echo unused, priority: -1}
+      urgent: {type: cli, command: echo unused, priority: 3}
+      normal: {type: cli, command: echo unused}
+      urgent_child: {type: cli, command: echo unused, priority: 5, depends_on: [urgent]}
+""",
+    )
+    service = PipelineService(config_path=config)
+    started = {task_id: threading.Event() for task_id in ("low", "urgent", "normal", "urgent_child")}
+    released = {task_id: threading.Event() for task_id in started}
+
+    def run_task(self, task):
+        started[task.task_id].set()
+        # The test's finally block releases every worker even on assertion failure.
+        released[task.task_id].wait()
+        return TaskExecutionResult(status="success", exit_code=0)
+
+    monkeypatch.setattr(TaskRunner, "run", run_task)
+    run = service.trigger_pipeline("flow")
+    try:
+        assert started["urgent"].wait(10)
+        assert started["normal"].wait(10)
+        assert not started["low"].is_set()
+        released["urgent"].set()
+        assert started["urgent_child"].wait(10)
+        assert not started["low"].is_set()
+        released["urgent_child"].set()
+        assert started["low"].wait(10)
+        released["low"].set()
+        released["normal"].set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and service.store.get_run(run.run_id).status in {"queued", "running"}:
+            time.sleep(0.02)
+        assert service.store.get_run(run.run_id).status == "success"
+        assert {task.status for task in service.store.list_task_runs(run.run_id)} == {"success"}
+    finally:
+        for event in released.values():
+            event.set()
+        service.shutdown_runtime()
 
 
 def test_dependency_order_beats_priority(tmp_path: Path) -> None:

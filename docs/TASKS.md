@@ -1,5 +1,11 @@
 # Tasks
 
+In v0.3.4, pausing a run lets active tasks finish but prevents additional task
+starts. Timeouts keep counting wall-clock time. Cancelled/timed-out tasks can be
+included in a resume retry; arbitrary Python callables still cannot be forcibly
+stopped. Task-level automatic retries remain planned. See the
+[release assessment](RELEASE_CHECK.md).
+
 A task is one executable unit inside a pipeline. This page covers the six task
 types and the keys that control how a task runs, fails, and reports.
 
@@ -75,6 +81,11 @@ A cycle is a load error naming the task it was found at.
 
 `priority` orders tasks that are otherwise ready at the same time — a number, a
 named level (`high`), or star shorthand (`***`).
+
+Priority chooses admission when execution slots are limited; it is not a
+completion order or strict timestamp order for concurrent workers. If several
+slots are free, selected tasks may start/log in either order. Use one slot or
+explicit dependencies when a strict execution order is required.
 
 ---
 
