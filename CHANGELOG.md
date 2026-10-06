@@ -11,7 +11,7 @@ rather than buried in the feature list.
 
 ## 0.3.4 — unreleased
 
-Release status: **HOLD**. See [the release assessment](docs/RELEASE_CHECK.md)
+Release status: **validated candidate; unpublished**. See [the release assessment](docs/RELEASE_CHECK.md)
 for evidence and the corrected Linux workflow's validation status.
 
 ### Added

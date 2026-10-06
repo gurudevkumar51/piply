@@ -63,18 +63,18 @@ The config-size problem is solved (`include:`, shipped in 0.3.0) and outbound
 alerting is in (Teams, 0.3.0–0.3.3). Audit history is now in the candidate.
 Shared run admission is implemented across manual, task-only, retry and queued
 triggers. Native PostgreSQL and Windows compatibility pass locally; the immediate
-release priority is validating the restored Linux/Python 3.13 workflow. All
+release priority is owner review of the validated candidate. All
 five Linux Python 3.10-3.14 jobs passed in run 657. No Windows CI runner is
-required by the corrected workflows.
+required by the corrected workflows; run 670 passed on the existing Linux runner.
 Audit transaction hardening and named credentials remain follow-up work.
 
-### Run admission — implemented; release CI sign-off pending
+### Run admission — implemented; validated
 
 Atomic run creation now enforces capacity across launch paths and shared-store
 owners. Direct requests reject excess work; queued triggers fill the configured
 limit and preserve excess work. `python -m tools.check_run_admission` now passes
 and remains a publishing gate. Native PostgreSQL race tests pass; corrected
-Linux CI validation is required before release approval. Broader pools/workers
+Linux CI validation passed in run 670. Broader pools/workers
 remain separate follow-up work.
 
 ### Split `piply.yaml` across files — **shipped in 0.3.0**
@@ -276,6 +276,6 @@ Recorded so it is not relitigated. Full reasoning in
 | Secure | Global API token; audit transaction gap | Named tokens, audit hardening |
 | Easy to use | No declared typed run-parameter schema | 0.5 declared `params:` |
 
-The next release task is **corrected Linux CI validation**. Audit
+The next release task is **owner review of the validated candidate**. Audit
 logging and local admission verification are implemented; named tokens,
 revocable session listings, and audit transaction hardening remain follow-ups.

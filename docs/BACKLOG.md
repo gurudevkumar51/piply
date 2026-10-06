@@ -1,7 +1,7 @@
 # Piply Backlog
 
-The v0.3.4 [release assessment](RELEASE_CHECK.md) is currently HOLD. Prioritize
-corrected Linux CI validation before publication. Native PostgreSQL
+The v0.3.4 [release assessment](RELEASE_CHECK.md) records a validated candidate.
+The corrected Linux workflow passed in run 670. Native PostgreSQL
 and Windows Python 3.10-3.14 are verified locally. P1.3 admission
 is implemented and its local gate passes; other planned features are not all
 prerequisites for this patch release. Existing verification sections below are
@@ -16,7 +16,8 @@ Windows runner is available. Both workflows now use the existing
 Run 656 is superseded after correcting invalid serial-log-order assertions in
 parallel priority fixtures. Single-slot ordering and true parallel slot
 contention are now tested separately. A Windows CI runner is not a release
-prerequisite. The corrected Linux workflow still needs validation. The
+prerequisite. The corrected Linux workflow passed at commit `490cae8`: lint,
+format, 380 tests with 25 PostgreSQL skips and all four admission paths. The
 configured origin mirrored the review branch to GitHub; subsequent pushes
 use the explicit Gitea URL. Do not merge, push staging, or publish without approval.
 
@@ -39,7 +40,7 @@ until their behavior and tests have been verified.
 | P0.3 Run-page clarity | Complete | Attention summary and retry action above graph; live completion controls; refresh recovery; mobile Runs overflow fixed. |
 | P1.1 Audit log | Complete | Persisted history; account/CLI/system actors; admin UI/API and local CLI; retention/migration; access, pagination and secret-handling regression tests. |
 | P1.2 Session/token management | Partially implemented | Password-bound cookies added; named account tokens and individual session controls pending. |
-| P1.3 Run concurrency enforcement | Implemented; CI sign-off pending | Atomic run/task reservation; shared manual/task/retry/queue capacity; 34 admission guards; four-path gate and 25 native PostgreSQL tests pass. Corrected Linux CI validation remains required. |
+| P1.3 Run concurrency enforcement | Implemented; validated | Atomic run/task reservation; shared manual/task/retry/queue capacity; 34 admission guards; four-path gate and 25 native PostgreSQL tests pass. Corrected Linux validation passed in run 670. |
 | P1.4 Audit transaction hardening | Pending | Changes and audit appends use separate transactions; a crash/storage failure can leave a gap. Documented in `docs/AUDIT.md`. |
 | P2.1 Task retry | Pending | Automatic retries inside a task slot. Existing run resume bug fixed for cancelled/timed-out tasks. |
 | P2.2 SLA warnings | Pending | Config, warnings, metrics, notifications. |
@@ -68,7 +69,7 @@ banner escaping, explicit backup/restore handle closure, demo-package exclusion,
 installed-wheel tooling, and a CLI callable-log capture fix found in fresh Conda.
 The test-only pytest minimum now includes the upstream security fix. The
 four-path admission reproducer now passes and remains a publishing gate. Real
-Linux CI validation is still required; native PostgreSQL evidence is recorded separately.
+Linux CI validation passed in run 670; native PostgreSQL evidence is recorded separately.
 
 Before the admission follow-up, full suites on Conda Python 3.13.16 and Windows Python 3.14
 each passed 341 tests with 20 PostgreSQL skips. Clean Windows QA identified the
@@ -322,7 +323,7 @@ global/admin-shaped.
 
 ---
 
-### P1.3 Run concurrency enforcement (implemented; CI sign-off pending)
+### P1.3 Run concurrency enforcement (implemented; validated)
 
 Run creation now checks capacity and inserts run/task records in one transaction.
 Queued and running records, including paused runs, reserve slots. Manual,
@@ -348,7 +349,7 @@ passed 375 tests with 25 real-PostgreSQL skips. Corrected installed wheels pass
 the smoke checks, including the unchanged four-path gate. Browser verification
 confirmed a paused run still holds its slot and a rejected overlap creates no
 extra run; same-run resume then completed all tasks. Corrected Linux
-CI must pass before publication. The graph distributions hidden by the
+CI passed in run 670. The graph distributions hidden by the
 old Git ignore rule now have narrow exceptions and must be committed with the
 candidate. The user has now authorized a review branch for validation only;
 staging/main merges and publication are not authorized.
@@ -363,7 +364,7 @@ PostgreSQL skips in their default SQLite suites. The reset fixture now requires
 CI review-branch pushes validate without publishing on the existing Linux
 runner and Python 3.13. Removed the unsupported Windows matrix and the
 PostgreSQL container that failed before tests. Workflows are included in source
-archive checks. The corrected Linux validation result remains outstanding.
+archive checks. The corrected Linux validation passed in run 670.
 
 ---
 

@@ -3,8 +3,8 @@
 For v0.3.4, follow the [release assessment](RELEASE_CHECK.md) before rollout.
 The local admission gate, native PostgreSQL, and Windows compatibility checks
 pass, as do Linux Python 3.10-3.14 jobs in review run 657. The workflow is
-restored to the existing Linux runner and Python 3.13; the correction needs
-validation before publication. No Windows CI runner is required. Fresh-install
+restored to the existing Linux runner and Python 3.13; the correction passed
+in review run 670. No Windows CI runner is required. Fresh-install
 graphs no longer depend on a CDN.
 
 This runbook is for operating and troubleshooting a Piply installation. It
@@ -488,8 +488,9 @@ Before exposing Piply beyond a local machine:
 
 ## Release Or Upgrade Checklist
 
-**Do not publish v0.3.4 while [the release assessment](RELEASE_CHECK.md) is
-HOLD.** Record CI and local integration evidence separately.
+The v0.3.4 [release assessment](RELEASE_CHECK.md) records a validated candidate.
+Publication requires the release owner's instruction. Record CI and local
+integration evidence separately.
 
 For maintainers, require the Linux validation job to pass. Run
 `python -m tools.check_run_admission`, verify wheel/source contents

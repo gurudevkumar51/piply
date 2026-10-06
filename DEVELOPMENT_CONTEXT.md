@@ -10,7 +10,7 @@ The reviewed candidate is committed on `codex/release-v0.3.4-validation`.
 Inspect current status/diffs before editing; do not reset, restage wholesale,
 or overwrite new user work. A clean review commit is not a publishing approval.
 
-Release status: **HOLD v0.3.4**. See `docs/RELEASE_CHECK.md` for evidence and
+Release status: **v0.3.4 validated candidate; unpublished**. See `docs/RELEASE_CHECK.md` for evidence and
 `docs/BACKLOG.md` for acceptance criteria. P1.3 run admission is implemented and
 its local gate passes. Native PostgreSQL and Windows Python 3.10-3.14 now pass;
 All Linux Python 3.10-3.14 jobs at head `20e6f7b` passed in Gitea run 657.
@@ -19,7 +19,11 @@ because its cached Python required GLIBC_2.38 absent from the job container.
 The owner clarified that no Windows runner is available and the previous
 Linux CI/CD worked. Both workflows are restored to the existing
 `ubuntu-latest` runner and Python 3.13, with no extra runner/container jobs.
-The corrected Linux workflow needs validation before publication.
+The corrected workflow passed in run 670 at commit `490cae8`: lint/format,
+380 tests with 25 PostgreSQL skips, and all four admission paths passed.
+Fresh artifact checks and isolated installed-wheel smoke also passed locally.
+The code fix is remote. Saved Gitea access is working again after a temporary
+authentication failure delayed the documentation-only result record.
 Run 656 is superseded after correcting parallel priority test assumptions.
 Do not require the owner to provision Windows infrastructure for this release.
 Local Windows and native PostgreSQL results remain separate test evidence.

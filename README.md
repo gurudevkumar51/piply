@@ -9,7 +9,7 @@ approved version, not this candidate.
 
 Windows Python 3.10-3.14 and native PostgreSQL parity checks now pass locally.
 Linux Python 3.10-3.14 review CI also passed. CI is restored to the existing
-Linux runner and Python 3.13; the corrected workflow needs validation.
+Linux runner and Python 3.13; the corrected workflow passed in review run 670.
 No Windows CI runner is required.
 `codex/` review-branch pushes validate without publishing. Do not push staging
 merely to test the candidate.
