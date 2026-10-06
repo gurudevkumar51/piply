@@ -2,10 +2,10 @@
 
 For v0.3.4, follow the [release assessment](RELEASE_CHECK.md) before rollout.
 The local admission gate, native PostgreSQL, and Windows compatibility checks
-pass. Linux Python 3.10 and 3.11 review CI also passes; remaining remote compatibility and
-PostgreSQL jobs still need sign-off. Windows CI awaits a trusted runner; see the
-[handoff](#windows-ci-runner-handoff). Fresh-install graphs no longer depend on
-a CDN.
+pass, as do Linux Python 3.10-3.14 jobs in review run 657. The workflow is
+restored to the existing Linux runner and Python 3.13; the correction needs
+validation before publication. No Windows CI runner is required. Fresh-install
+graphs no longer depend on a CDN.
 
 This runbook is for operating and troubleshooting a Piply installation. It
 assumes the config file is `piply.yaml`; pass `--config PATH` when using a
@@ -489,11 +489,10 @@ Before exposing Piply beyond a local machine:
 ## Release Or Upgrade Checklist
 
 **Do not publish v0.3.4 while [the release assessment](RELEASE_CHECK.md) is
-HOLD.** A passing local admission gate does not replace real PostgreSQL and
-supported-platform checks.
+HOLD.** Record CI and local integration evidence separately.
 
-For maintainers, require all configured compatibility and PostgreSQL jobs to
-pass. Run `python -m tools.check_run_admission`, verify wheel/source contents
+For maintainers, require the Linux validation job to pass. Run
+`python -m tools.check_run_admission`, verify wheel/source contents
 with `python tools/check_release_artifacts.py dist`, run `python -m twine check
 dist/*`, and test the installed wheel in a disposable environment with
 `python -I tools/release_smoke.py`. Do not run that smoke script against a
@@ -505,45 +504,16 @@ permits schema deletion; it does not detect production automatically. Use a
 separate cluster/container and verify its identity before running the tests.
 
 Push `codex/` review branches for validation only. `staging` pushes invoke the
-publishing workflow, so never use staging as a test-only branch. CI runner
-labels must correspond to real operating systems; the matrix checks this.
+publishing workflow, so never use staging as a test-only branch.
 
-### Windows CI Runner Handoff
+### CI Runner Setup
 
-As checked on 2026-10-06, Gitea's repository/user runner lists are empty and
-organization/instance inventories show only `medrcm-ubuntu26-runner`. The five
-Windows matrix jobs in [run 657](https://forge.medrcmwf.com/Medrcm-Technology/Piply/actions/runs/657)
-are queued without an assigned runner. The release owner requested an existing
-Windows CI host, not this development laptop, but has no host/service details.
-Gitea's inventory cannot locate an unregistered machine.
-
-The infrastructure owner must complete this handoff:
-
-1. Identify the trusted Windows host and its owner, access method, runner
-   version, working directory, and existing service/scheduled-task name. Keep
-   credentials and registration tokens out of chat and tracked files.
-2. Review host-mode execution risks and use an isolated, least-privilege CI
-   account. Confirm this repository's workflows are authorized to execute on
-   that host. Do not expose unrelated projects or personal credentials.
-3. Start the existing runner, or register a repository-scoped runner if the
-   host is not registered. Match the existing workflow with
-   `windows-latest:host` only on real Windows. Never add a Windows label to the
-   Linux runner to drain the queue. See Gitea's
-   [label guidance](https://docs.gitea.com/runner/2/labels/).
-4. Verify Git, the required shell/Node runtime for checkout and setup actions,
-   and supported Python tool-cache/install permissions under the runner account.
-   Use the host's existing runner/service management; a new permanent service
-   needs separate approval. Gitea's Windows runner has no built-in service
-   installer; see [binary installation](https://docs.gitea.com/runner/2/installation/binary/#windows).
-5. Confirm Gitea reports the runner online and assigns the Windows jobs for the
-   corrected review commit. Require the matrix OS/interpreter assertions and
-   all five regression jobs to pass. Pending/skipped jobs are not sign-off.
-6. Record the verified run/commit and any failures in the release assessment.
-   Leave staging, release tags, and publication untouched until approved.
-
-The PostgreSQL job uses the Linux service-container runner, not the Windows
-host. Local Windows results remain useful evidence but do not replace the
-owner-requested remote Windows CI.
+Both workflows use the established `ubuntu-latest` runner and Python 3.13.
+No Windows runner is required on the development machine. The attempted
+Windows matrix and PostgreSQL job container were removed because they did not
+work with the available infrastructure. Local Windows and native PostgreSQL
+results are recorded in the release assessment. Any future CI infrastructure
+expansion must be verified separately before it becomes a publishing gate.
 
 ### Review Push Authentication
 

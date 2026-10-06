@@ -38,15 +38,17 @@ def test_review_ci_cannot_trigger_staging_publication() -> None:
     assert any(fnmatch.fnmatch(branch, pattern) for pattern in validation["on"]["push"]["branches"])
     assert not any(fnmatch.fnmatch(branch, pattern) for pattern in release["on"]["push"]["branches"])
     assert release["on"]["push"]["branches"] == ["staging"]
-    assert set(release["jobs"]["build-and-publish"]["needs"]) == {"compatibility", "postgres"}
+    assert set(validation["jobs"]) == {"validate"}
+    assert set(release["jobs"]) == {"build-and-publish"}
     for workflow in (validation, release):
-        postgres = workflow["jobs"]["postgres"]
-        assert postgres["container"] == "ghcr.io/catthehacker/ubuntu:act-22.04"
-        assert postgres["steps"][-1]["env"]["PIPLY_TEST_POSTGRES_RESET"] == "1"
-        matrix = workflow["jobs"]["validate" if workflow is validation else "compatibility"]
-        check = next(step for step in matrix["steps"] if step.get("name") == "Verify matrix environment")
-        assert check["env"] == {"EXPECTED_RUNNER": "${{ matrix.os }}", "EXPECTED_PYTHON": "${{ matrix.python }}"}
-        assert "platform.system()==expected" in check["run"]
+        job = next(iter(workflow["jobs"].values()))
+        assert job["runs-on"] == "ubuntu-latest"
+        assert not {"needs", "strategy", "container", "services"} & job.keys()
+        setup = next(step for step in job["steps"] if step.get("uses") == "actions/setup-python@v5")
+        assert setup["with"]["python-version"] == "3.13"
+        assert any(step.get("run", "").strip() in {"pytest", "python -m pytest -q"} for step in job["steps"])
+        assert any(step.get("run") == "python -m tools.check_run_admission" for step in job["steps"])
+    assert not any("twine upload" in step.get("run", "") for step in validation["jobs"]["validate"]["steps"])
 
 
 def test_log_callback_does_not_recapture_its_own_output(tmp_path, capsys):

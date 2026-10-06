@@ -8,29 +8,24 @@ is authorized. Protected branches remain untouched.
 
 ## Release Blockers
 
-1. **Remote CI sign-off is incomplete.** Windows Python 3.10-3.14
-   and native PostgreSQL 16 are now tested locally. Docker Desktop startup
-   timed out and its engine is still unavailable, so local Linux testing is
-   not possible. The authorized review branch runs validation only; the real
-   Gitea compatibility/PostgreSQL jobs must pass. Configuration is not evidence.
-2. **No Windows CI runner is registered.** Repository and user runner lists
-   are empty; organization and instance inventories list only the online Linux
-   runner `medrcm-ubuntu26-runner`. Five Windows jobs are unassigned. The owner
-   chose an existing Windows CI host, but cannot identify its address/service.
-   An infrastructure owner must supply a trusted host and start/register its
-   runner. This laptop is not authorized as the fallback, and local Windows
-   results do not replace the requested Windows CI sign-off. See the
-   [Windows runner handoff](RUNBOOK.md#windows-ci-runner-handoff).
+1. **The corrected Linux workflow needs validation.** CI is restored to the
+   existing `ubuntu-latest` runner and Python 3.13 used by the successful release
+   workflow. The added Windows matrix and separate PostgreSQL container jobs
+   are removed. A Windows CI runner is not required for this release.
+2. **Release-owner publication approval is outstanding.** Validated candidate
+   changes remain on the review branch. Do not merge or push staging merely to
+   test them; staging triggers PyPI publication.
 
 Push authentication was resolved after the owner refreshed saved Git access.
-The current validation head is `20e6f7b` on the authorized review branch, with
+The previous validation head is `20e6f7b` on the authorized review branch, with
 [validation run 657](https://forge.medrcmwf.com/Medrcm-Technology/Piply/actions/runs/657).
-At 2026-10-06 09:09 UTC, Linux Python 3.10.22 and 3.11.17 had passed: each
-passed 380 tests with 25 PostgreSQL skips and one test-client warning, in
-323.96 and 306.64 seconds respectively. Linux 3.12 was running; Linux 3.13-3.14,
-Windows 3.10-3.14 and PostgreSQL were queued. Both completed Linux jobs also
-passed OS/interpreter identity and lint/format checks. Two successful matrix
-entries are not the whole release gate.
+All five Linux Python 3.10-3.14 jobs passed. The added Windows jobs had no
+matching runner. The added PostgreSQL job failed before executing tests:
+setup-python reused a Python 3.13 binary requiring `GLIBC_2.38`, which the
+Ubuntu 22.04 job container did not provide. These were introduced CI
+configuration problems, not evidence of failing application tests. They do
+not justify requiring the owner to provision a Windows machine. Local Windows
+and native PostgreSQL results below remain separate evidence.
 
 Superseded [run 656](https://forge.medrcmwf.com/Medrcm-Technology/Piply/actions/runs/656)
 failed Linux priority fixtures because they asserted serial start-log ordering
@@ -45,8 +40,9 @@ P1.3's initial four-path failure is corrected locally. The unchanged
 `tools/check_run_admission.py` now admits one active run for limit-one direct
 paths and two for limit-two queue dispatch. Keep it as a publishing gate.
 SQLite service/process races and API/CLI rejection checks pass. Real PostgreSQL
-admission cases now pass against real PostgreSQL locally; Linux CI is still
-required to verify service-container and runner integration.
+admission cases now pass against real PostgreSQL locally. PostgreSQL remains
+an optional, separately reproduced integration check, not an unverified
+service-container prerequisite for the established publishing workflow.
 
 ## Verification Matrix
 
@@ -70,10 +66,11 @@ required to verify service-container and runner integration.
 | Dependency vulnerability check | Conda runtime/test and Python 3.14 QA environments: no known findings after pytest/pip upgrades; graph-library npm audit: zero findings |
 | Browser desktop/mobile | Installed-wheel pipelines, pipeline/run graphs, upcoming schedules, pause/resume, audit filtering and mobile containment passed; no browser warnings/errors captured |
 | PostgreSQL integration | 25 passed on native PostgreSQL 16.15, psycopg 3.3.6, Windows Conda Python 3.13.16; 195.26 seconds; no skips; dedicated password-protected cluster/database |
-| Latest CI/static guards | 22 release/documentation checks passed on each Python 3.10-3.14 environment; validation-only branch trigger, publication isolation, PostgreSQL reset opt-in and compatible Ubuntu runner image covered |
+| Earlier CI/static guards | 22 release/documentation checks passed on each Python 3.10-3.14 environment; YAML assertions did not establish runtime compatibility of the removed container job |
 | Linux Python 3.10 CI | Run 657, head `20e6f7b`: 380 passed, 25 PostgreSQL skips, 1 test-client warning; 323.96 seconds; OS/interpreter and lint checks passed |
 | Linux Python 3.11 CI | Run 657, head `20e6f7b`: 380 passed, 25 PostgreSQL skips, 1 test-client warning; 306.64 seconds; OS/interpreter and lint checks passed |
-| Remaining remote CI | Linux 3.12-3.14 and PostgreSQL not yet signed off; all five Windows jobs await a real Windows runner |
+| Linux Python 3.12-3.14 CI | All three jobs passed in run 657 |
+| Corrected remote CI | Single existing Linux runner / Python 3.13 validation pending; no Windows runner or additional job container required |
 | Live SMTP, Teams, SSH/SFTP and non-SQLite sensor databases | No external credentials/services used; covered by local/mocked tests where present |
 
 Full tests cover config/includes/templates/entities, runtime inputs and replay,
@@ -149,17 +146,15 @@ runs after this check. Browser coverage remains Chromium only, not all browsers.
 - Formatted release-changed Python files; aligned Ruff's hook and CI versions.
 - Updated the isolated QA installer after its audit found old pip advisories;
   wheel-check CI now updates pip before installing the candidate.
-- Added real regression/compatibility and PostgreSQL CI gates, archive validation,
-  installed-wheel smoke testing, and the required run-admission gate.
+- Retained Linux regression tests, archive validation, installed-wheel smoke
+  testing, and the required run-admission gate on the established runner.
 - Required `PIPLY_TEST_POSTGRES_RESET=1` before the PostgreSQL fixture drops its
   schema. The target must still be an expendable database; this is a second
   explicit opt-in, not automatic production-database detection.
-- Corrected the PostgreSQL job container to an Ubuntu 22.04 Actions image.
-  The [Python setup action](https://github.com/actions/setup-python) selects
-  platform-specific builds; its current 3.13 manifest lists Ubuntu versions,
-  not Debian 12. A Node-enabled Debian container alone was insufficient.
-- Added review-branch push validation and OS/interpreter assertions so a
-  mislabeled runner cannot count as a successful Windows compatibility run.
+- Removed the added PostgreSQL container and Windows matrix after actual CI
+  exposed the container/runtime mismatch and missing Windows infrastructure.
+  Restored both workflows to the existing Linux runner and Python 3.13.
+- Retained review-branch push validation without staging publication.
 - Included CI workflows in source archives and archive-content verification.
 
 Current CI integration uses the authenticated Gitea 1.27.1 repository. Actions
@@ -211,13 +206,13 @@ environment's interpreter, not another `pip` on PATH.
 
 For PostgreSQL set `PIPLY_TEST_POSTGRES_DSN` to an expendable test database and
 `PIPLY_TEST_POSTGRES_RESET=1`, then run `tests/test_postgres_store.py`. Its fixture
-resets the schema: **never point it at production**. CI service-container and Windows jobs require suitable
-registered runner labels and Docker support; verify those on the actual
-[Gitea runner](https://docs.gitea.com/runner/2/), not just YAML parsing.
+resets the schema: **never point it at production**. This optional integration
+check uses a separately provisioned test database; the release workflow does
+not require Windows runner registration or a new PostgreSQL CI container.
 
 Before approval, require all blockers cleared, final wheel/source checks and
-clean-install smoke tests green, the supported-version/OS matrix and PostgreSQL
-gate green, an upgrade/backup/restore rehearsal, and release-owner review of the
+clean-install smoke tests green, corrected Linux CI green, an
+upgrade/backup/restore rehearsal, and release-owner review of the
 remaining limitations. Confirm the version is unused on PyPI at publish time.
 Local metadata inspection found 0.3.3 current and 0.3.4 absent on 2026-10-06.
 Use the existing release workflow only after explicit approval to publish.

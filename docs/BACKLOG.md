@@ -1,23 +1,23 @@
 # Piply Backlog
 
 The v0.3.4 [release assessment](RELEASE_CHECK.md) is currently HOLD. Prioritize
-Linux and remote compatibility CI sign-off before publication. Native PostgreSQL
+corrected Linux CI validation before publication. Native PostgreSQL
 and Windows Python 3.10-3.14 are verified locally. P1.3 admission
 is implemented and its local gate passes; other planned features are not all
 prerequisites for this patch release. Existing verification sections below are
 historical batch records, not substitutes for release sign-off.
 
-The corrected candidate is committed as `20e6f7b` on the authorized review
-branch and runs Gitea validation 657. Linux Python 3.10 and 3.11 each passed 380 tests with
-25 PostgreSQL skips; remaining Linux and remote PostgreSQL checks are pending.
+The previous candidate at `20e6f7b` ran Gitea validation 657. All five Linux
+Python 3.10-3.14 jobs passed. The added Windows jobs had no runner; the
+PostgreSQL container job failed to start Python because of a GLIBC mismatch.
+The owner confirmed the established Linux CI/CD setup was working and no
+Windows runner is available. Both workflows now use the existing
+`ubuntu-latest` runner and Python 3.13 without added runner/container jobs.
 Run 656 is superseded after correcting invalid serial-log-order assertions in
 parallel priority fixtures. Single-slot ordering and true parallel slot
-contention are now tested separately. All five Windows jobs await a runner:
-all visible inventories list only one Linux runner. The owner chose an existing
-Windows host but cannot identify it; an infrastructure owner must provide a
-trusted host/service. Local Windows results are not the requested CI substitute.
-See the [Windows runner handoff](RUNBOOK.md#windows-ci-runner-handoff). The
-configured origin also mirrored the review branch to GitHub; subsequent pushes
+contention are now tested separately. A Windows CI runner is not a release
+prerequisite. The corrected Linux workflow still needs validation. The
+configured origin mirrored the review branch to GitHub; subsequent pushes
 use the explicit Gitea URL. Do not merge, push staging, or publish without approval.
 
 This backlog consolidates the current open work after reviewing the codebase,
@@ -39,7 +39,7 @@ until their behavior and tests have been verified.
 | P0.3 Run-page clarity | Complete | Attention summary and retry action above graph; live completion controls; refresh recovery; mobile Runs overflow fixed. |
 | P1.1 Audit log | Complete | Persisted history; account/CLI/system actors; admin UI/API and local CLI; retention/migration; access, pagination and secret-handling regression tests. |
 | P1.2 Session/token management | Partially implemented | Password-bound cookies added; named account tokens and individual session controls pending. |
-| P1.3 Run concurrency enforcement | Implemented; CI sign-off pending | Atomic run/task reservation; shared manual/task/retry/queue capacity; 34 admission guards; four-path gate and 25 native PostgreSQL tests pass. Full remote compatibility/PostgreSQL CI remains required. |
+| P1.3 Run concurrency enforcement | Implemented; CI sign-off pending | Atomic run/task reservation; shared manual/task/retry/queue capacity; 34 admission guards; four-path gate and 25 native PostgreSQL tests pass. Corrected Linux CI validation remains required. |
 | P1.4 Audit transaction hardening | Pending | Changes and audit appends use separate transactions; a crash/storage failure can leave a gap. Documented in `docs/AUDIT.md`. |
 | P2.1 Task retry | Pending | Automatic retries inside a task slot. Existing run resume bug fixed for cancelled/timed-out tasks. |
 | P2.2 SLA warnings | Pending | Config, warnings, metrics, notifications. |
@@ -68,7 +68,7 @@ banner escaping, explicit backup/restore handle closure, demo-package exclusion,
 installed-wheel tooling, and a CLI callable-log capture fix found in fresh Conda.
 The test-only pytest minimum now includes the upstream security fix. The
 four-path admission reproducer now passes and remains a publishing gate. Real
-PostgreSQL and compatibility CI sign-off are still required.
+Linux CI validation is still required; native PostgreSQL evidence is recorded separately.
 
 Before the admission follow-up, full suites on Conda Python 3.13.16 and Windows Python 3.14
 each passed 341 tests with 20 PostgreSQL skips. Clean Windows QA identified the
@@ -339,15 +339,16 @@ roll back; failed engine dispatches release the slot as interrupted runs.
 The four-path gate passes. Focused checks cover limits one/two, paused runs,
 service/process/dispatcher races, task/tenant scope, API/CLI errors, and failure
 recovery. The five admission cases now pass within the 25-case real PostgreSQL
-16.15 parity run on Windows; service-container/Linux CI remains required.
+16.15 parity run on Windows. The established Linux workflow does not require
+a separate PostgreSQL service-container job.
 Final full-suite and installed-wheel evidence belongs in the release assessment.
 
 Final full suites on Conda Python 3.13.16 and standard Windows Python 3.14 each
 passed 375 tests with 25 real-PostgreSQL skips. Corrected installed wheels pass
 the smoke checks, including the unchanged four-path gate. Browser verification
 confirmed a paused run still holds its slot and a rejected overlap creates no
-extra run; same-run resume then completed all tasks. PostgreSQL/compatibility
-CI must still pass before publication. The graph distributions hidden by the
+extra run; same-run resume then completed all tasks. Corrected Linux
+CI must pass before publication. The graph distributions hidden by the
 old Git ignore rule now have narrow exceptions and must be committed with the
 candidate. The user has now authorized a review branch for validation only;
 staging/main merges and publication are not authorized.
@@ -359,11 +360,10 @@ Fresh Windows Python 3.10.21, 3.11.16 and 3.12.14 each passed 378 tests with 25
 PostgreSQL skips in their default SQLite suites. The reset fixture now requires
 `PIPLY_TEST_POSTGRES_RESET=1` as well as the disposable test DSN.
 
-CI review-branch pushes validate without publishing. The PostgreSQL job now
-uses a Node-enabled Ubuntu Actions image compatible with setup-python's build
-manifest; a bare Node/Debian image was insufficient. Matrix jobs assert actual
-OS/interpreter rather than trusting labels. Workflows are included in source
-archive checks. Actual review CI results remain the release blocker.
+CI review-branch pushes validate without publishing on the existing Linux
+runner and Python 3.13. Removed the unsupported Windows matrix and the
+PostgreSQL container that failed before tests. Workflows are included in source
+archive checks. The corrected Linux validation result remains outstanding.
 
 ---
 

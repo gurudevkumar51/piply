@@ -12,12 +12,12 @@ rather than buried in the feature list.
 ## 0.3.4 — unreleased
 
 Release status: **HOLD**. See [the release assessment](docs/RELEASE_CHECK.md)
-for evidence and checks still requiring real PostgreSQL/compatibility CI.
+for evidence and the corrected Linux workflow's validation status.
 
 ### Added
 
-- Validation-only `codex/` branch pushes, checked OS/interpreter matrix jobs,
-  and explicit PostgreSQL schema-reset consent for the real parity tests.
+- Validation-only `codex/` branch pushes on the existing Linux runner, and
+  explicit PostgreSQL schema-reset consent for separately run parity tests.
 
 - Durable audit history for run controls, scheduling, account/permission
   changes, SMTP updates/tests, notification tests, database switches/migrations,
@@ -44,8 +44,8 @@ for evidence and checks still requiring real PostgreSQL/compatibility CI.
   graphs no longer depend on a public JavaScript CDN being reachable.
 - Narrow Git ignore exceptions retain bundled graph distributions in source
   control instead of hiding them under the generic `dist/` rule.
-- PostgreSQL CI uses a Node-enabled Ubuntu Actions container matching the
-  setup-python build manifest rather than an unsupported Debian base.
+- Removed the added Windows matrix and PostgreSQL container jobs, restoring
+  the established Linux/Python 3.13 CI setup without new runner requirements.
 - Priority tests distinguish single-slot ordering from parallel admission;
   worker log order is not used as proof of scheduler ordering. Parallel slot
   contention is checked across scheduling rounds.
@@ -168,9 +168,10 @@ for evidence and checks still requiring real PostgreSQL/compatibility CI.
   and developer handoff for the candidate. Removed unsupported concurrency
   guarantees and stale statements about audit history and sessions.
 - Added a release assessment separating passed checks, failed gates, and
-  unverified environments. Publishing now requires a supported-Python/OS
-  matrix, PostgreSQL tests, installed-wheel checks, archive verification, and
-  the run-admission contract. Workflow configuration is not proof of a CI pass.
+  unverified environments. Publishing retains Linux validation, installed-wheel
+  checks, archive verification, and the run-admission contract. Local Windows
+  and PostgreSQL results are recorded separately. Workflow configuration is
+  not proof of a CI pass.
 
 - **Six new topic guides, and an index.** The reference had grown to 1,700 lines,
   which is the right shape for looking up a default and the wrong one for
