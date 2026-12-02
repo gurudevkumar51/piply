@@ -115,8 +115,12 @@ pipeline_deployments:
 | Kind | Rule |
 | --- | --- |
 | Mapping (`variables`, `env`, `tasks`) | Merged key by key |
-| Scalar (`schedule`, `timeout`, `enabled`) | Replaced |
+| Scalar (`schedule`, `timeout`, `enabled`, `connection`) | Replaced |
 | **List** (`tags`, `triggers_on_success`) | **Replaced wholesale** |
+
+Setting `connection:` on a template provides a shared default database for its
+SQL tasks and SQL sensors; any deployment (or individual task) can override it
+atomically (with task override > merged deployment > template).
 
 The list rule surprises people: `tags: [gamma]` on a deployment **discards** the
 template's tags rather than appending to them. To keep both, list both.

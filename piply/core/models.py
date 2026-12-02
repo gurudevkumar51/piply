@@ -7,10 +7,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from .sql_adapters import mask_connection_secret
+
 RunStatus = Literal["queued", "running", "success", "failed", "skipped", "cancelled", "interrupted", "timed_out"]
 TaskStatus = Literal["queued", "running", "success", "failed", "skipped", "cancelled", "interrupted", "timed_out"]
 TriggerType = Literal["manual", "schedule", "api", "pipeline", "retry", "sensor", "task"]
-TaskType = Literal["python", "cli", "api", "ssh", "email", "webhook"]
+TaskType = Literal["python", "cli", "api", "ssh", "email", "webhook", "sql"]
 RetryMode = Literal["startover", "resume"]
 SensorType = Literal["file_sensor", "sql_sensor", "api_sensor"]
 QueueStatus = Literal["queued", "dispatching", "dispatched", "failed"]
@@ -176,6 +178,8 @@ class TaskDefinition:
     email_to: tuple[str, ...] = ()
     email_subject: str | None = None
     email_body: str | None = None
+    connection: str | None = None
+    query: str | None = None
     variable_templates: dict[str, object] = field(default_factory=dict)
 
     @property
@@ -225,6 +229,16 @@ class TaskDefinition:
             return f"email -> {', '.join(self.email_to)}"
         if self.task_type == "webhook":
             return f"webhook -> {self.url or '<missing url>'}"
+        if self.task_type == "sql":
+            target = mask_connection_secret(self.connection) or self.connection or "<missing connection>"
+            if self.path is not None:
+                return f"sql ({target}) <- {self.path}"
+            if self.query:
+                compact = " ".join(self.query.split())
+                if len(compact) > 120:
+                    compact = f"{compact[:117]}..."
+                return f"sql ({target}) -> {compact}"
+            return f"sql ({target}) <missing query>"
         return self.task_id
 
 
@@ -237,6 +251,7 @@ class PipelineDefinition:
     description: str
     tasks: dict[str, TaskDefinition]
     variables: dict[str, str] = field(default_factory=dict)
+    connection: str | None = None
     template_id: str | None = None
     deployment_id: str | None = None
     tags: tuple[str, ...] = ()

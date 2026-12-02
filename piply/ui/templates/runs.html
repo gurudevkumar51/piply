@@ -24,28 +24,45 @@
         </div>
     </section>
 
-    <section class="panel tight-panel" id="upcoming-pipelines">
+    <section class="panel tight-panel" id="upcoming-panel">
         <div class="panel-header">
-            <h2 class="panel-title">Scheduled in the next 15 minutes</h2>
+            <h2 class="panel-title">Next 5 upcoming pipelines</h2>
         </div>
+        <p class="footer-note" id="upcoming-feedback" role="status" hidden></p>
+        <div id="upcoming-pipelines">
         {% if upcoming_pipelines %}
         <div class="table-wrap">
             <table class="data-table">
-                <thead><tr><th>Pipeline</th><th>Scheduled for</th><th>Status</th></tr></thead>
+                <thead><tr><th>Pipeline</th><th>Scheduled for</th><th>Status</th><th>Action</th></tr></thead>
                 <tbody>
                     {% for item in upcoming_pipelines %}
                     <tr>
                         <td><a href="/pipelines/{{ item.pipeline_id }}">{{ item.pipeline_title }}</a></td>
-                        <td><time datetime="{{ item.scheduled_for.isoformat() }}">{{ item.scheduled_for.astimezone().strftime('%Y-%m-%d %H:%M') }}</time> <span class="muted">{{ item.label }}</span></td>
+                        <td class="nowrap"><time datetime="{{ item.scheduled_for.isoformat() }}">{{ item.scheduled_for.astimezone().strftime('%Y-%m-%d %H:%M') }}</time> <span class="muted">{{ item.label }}</span></td>
                         <td><span class="status-badge {{ item.state }}">{{ item.state }}</span></td>
+                        <td>
+                            <div class="table-actions">
+                                {% if item.state == "scheduled" %}
+                                <button class="button primary tiny-button"
+                                        type="button"
+                                        data-upcoming-run
+                                        data-pipeline-id="{{ item.pipeline_id }}"
+                                        data-scheduled-for="{{ item.scheduled_for.isoformat() }}"
+                                        onclick="runUpcomingNow('{{ item.pipeline_id }}', '{{ item.scheduled_for.isoformat() }}', this)">Run now</button>
+                                {% else %}
+                                <span class="muted">Unavailable</span>
+                                {% endif %}
+                            </div>
+                        </td>
                     </tr>
                     {% endfor %}
                 </tbody>
             </table>
         </div>
         {% else %}
-        <div class="empty-state">No scheduled pipelines in the next 15 minutes.</div>
+        <div class="empty-state">No upcoming scheduled pipelines.</div>
         {% endif %}
+        </div>
     </section>
 
     <section class="panel tight-panel">
@@ -216,13 +233,67 @@
 // free.
 const RUNS_REFRESH_MS = 10000;
 let runsRefreshTimer = null;
+let upcomingLaunchPending = false;
 
 function runsRefreshBlocked() {
     // Never yank the table out from under someone who is reading logs or
-    // part-way through changing a filter.
+    // part-way through changing a filter or submitting an upcoming run.
+    if (upcomingLaunchPending) return true;
     if (document.getElementById("run-logs-drawer")?.classList.contains("open")) return true;
     const active = document.activeElement;
     return !!active && ["SELECT", "INPUT", "TEXTAREA"].includes(active.tagName);
+}
+
+function showUpcomingFeedback(html, isError = false) {
+    const banner = document.getElementById("upcoming-feedback");
+    if (!banner) return;
+    banner.hidden = false;
+    banner.style.color = isError ? "var(--red)" : "var(--green)";
+    banner.innerHTML = html;
+}
+
+async function runUpcomingNow(pipelineId, scheduledFor, button) {
+    if (button && button.disabled) return;
+    const variables = await collectRuntimeInputs(pipelineId);
+    if (variables === null) {
+        return;
+    }
+
+    upcomingLaunchPending = true;
+    const originalLabel = button ? button.textContent : "Run now";
+    if (button) {
+        button.disabled = true;
+        button.textContent = "Starting...";
+    }
+    try {
+        const search = new URLSearchParams(window.location.search);
+        const run = await piplyRequest("/runs/upcoming/run", {
+            method: "POST",
+            body: JSON.stringify({
+                pipeline_id: pipelineId,
+                scheduled_for: scheduledFor,
+                variables,
+                filter_pipeline_id: search.get("pipeline_id") || null,
+                filter_tag: search.get("tag") || null,
+            }),
+        });
+        const runId = escapeHtml(run.id || "");
+        const title = escapeHtml(run.pipeline_title || pipelineId);
+        showUpcomingFeedback(
+            `Started <a class="mono" href="/runs/${runId}">${runId}</a> for ${title} ahead of schedule.`,
+            false,
+        );
+        upcomingLaunchPending = false;
+        await refreshRunsList();
+    } catch (error) {
+        showUpcomingFeedback(escapeHtml(error.message || "Could not start scheduled run."), true);
+        upcomingLaunchPending = false;
+        if (button) {
+            button.disabled = false;
+            button.textContent = originalLabel;
+        }
+        await refreshRunsList();
+    }
 }
 
 async function refreshRunsList() {

@@ -238,6 +238,10 @@ class Dialect(ABC):
     def lock_run_admission(self, connection: Connection, pipeline_id: str) -> None:
         """Serialize a pipeline's capacity check and run insert until commit."""
 
+    def is_unique_violation(self, exc: BaseException) -> bool:
+        """Return whether a backend exception represents a unique-constraint conflict."""
+        return False
+
     def vacuum(self, connection: Connection) -> None:
         """Reclaim free space."""
         connection.execute("VACUUM")
@@ -298,6 +302,10 @@ class SqliteDialect(Dialect):
         del pipeline_id
         connection.execute("BEGIN IMMEDIATE")
 
+    def is_unique_violation(self, exc: BaseException) -> bool:
+        """Return whether SQLite raised a constraint conflict."""
+        return isinstance(exc, sqlite3.IntegrityError)
+
 
 class PostgresDialect(Dialect):
     """Opt-in backend for deployments with a managed database."""
@@ -327,6 +335,14 @@ class PostgresDialect(Dialect):
             "SELECT pipeline_id FROM pipeline_overrides WHERE pipeline_id = ? FOR UPDATE",
             (pipeline_id,),
         ).fetchone()
+
+    def is_unique_violation(self, exc: BaseException) -> bool:
+        """Return whether PostgreSQL raised SQLSTATE 23505 (unique_violation)."""
+        return (
+            getattr(exc, "sqlstate", None) == "23505"
+            or getattr(exc, "pgcode", None) == "23505"
+            or exc.__class__.__name__ == "UniqueViolation"
+        )
 
     def describe(self) -> str:
         """Return the DSN with any password redacted."""

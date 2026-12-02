@@ -74,6 +74,7 @@ deduplication returns the original run rather than rejecting a duplicate.
 | `POST` | `/api/pipelines/{id}/pause` | `edit` | Pause the schedule |
 | `POST` | `/api/pipelines/{id}/resume` | `edit` | Resume the schedule |
 | `GET` | `/api/pipelines/{id}/tasks/{task_id}` | `view` | One task definition |
+| `GET` | `/api/pipelines/{id}/tasks/{task_id}/source` | `view` | Safe task code, SQL, script, or request preview |
 
 ### Running
 
@@ -140,6 +141,8 @@ Runs inherit the permissions of the pipeline that produced them.
 | `GET` | `/api/runs/{run_id}/logs` | `view` | Paginated logs, `?limit=&offset=` |
 | `GET` | `/api/runs/{run_id}/tasks/{task_id}` | `view` | One task run with logs and output |
 | `GET` | `/api/runs/{run_id}/tasks/{task_id}/output` | `view` | Captured task output |
+| `GET` | `/api/runs/{run_id}/tasks/{task_id}/source` | `view` | Safe task code, SQL, script, or request preview for this run |
+| `POST` | `/runs/upcoming/run` | `run` | Scoped Runs-page action starting a listed upcoming schedule slot early |
 | `POST` | `/api/runs/{run_id}/tasks/{task_id}/retry` | `run` | Resume from that task |
 | `GET` | `/api/runs/{run_id}/config` | `view` | Runtime configuration snapshot |
 | `GET` | `/api/runs/{run_id}/artifacts` | `view` | Files the run recorded |

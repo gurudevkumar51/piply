@@ -39,6 +39,8 @@ _PLACEHOLDER_FIELDS = (
     "call",
     "python",
     "shell",
+    "query",
+    "connection",
 )
 
 #: Fields holding a collection whose members can carry placeholders.

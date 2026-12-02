@@ -184,7 +184,10 @@
       viewport.classList.add("dragging");
     });
 
-    viewport.addEventListener("dblclick", () => {
+    viewport.addEventListener("dblclick", (event) => {
+      if (event.target.closest(".dag-node-group")) {
+        return;
+      }
       state.selectedNodeId = null;
       redraw();
     });
@@ -412,7 +415,10 @@
       const palette = dagPalette(node.status);
       const isSelected = state.selectedNodeId === node.task_id;
       const isDimmed = lineage && !lineage.has(node.task_id);
-      const clickable = clickableStatuses.includes(node.status) || typeof options.onNodeClick === "function";
+      const clickable =
+        clickableStatuses.includes(node.status) ||
+        typeof options.onNodeClick === "function" ||
+        typeof options.onNodeDoubleClick === "function";
       const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
       group.setAttribute(
         "transform",
@@ -505,8 +511,21 @@
       hintNode.setAttribute("x", "16");
       hintNode.setAttribute("y", durationText ? "100" : "88");
       hintNode.setAttribute("class", "dag-hint");
-      hintNode.textContent = isSelected ? "selected" : "click for actions";
+      const canInspectSource = typeof options.onNodeDoubleClick === "function" && node.task_type !== "pipeline";
+      const hintText = canInspectSource
+        ? isSelected
+          ? "selected | dbl-click code"
+          : "click actions | dbl-click code"
+        : isSelected
+          ? "selected"
+          : "click for actions";
       group.appendChild(hintNode);
+      pendingLabels.push({
+        element: hintNode,
+        full: hintText,
+        maxWidth: node.width - 32,
+        mode: "end",
+      });
 
       if (clickable && typeof options.onNodeClick === "function") {
         group.style.cursor = "pointer";
@@ -514,7 +533,18 @@
           event.preventDefault();
           event.stopPropagation();
           state.selectedNodeId = node.task_id;
-          options.onNodeClick(node, { selectedNodeId: state.selectedNodeId });
+          options.onNodeClick(node, { selectedNodeId: state.selectedNodeId, detail: event.detail || 1 });
+          redraw();
+        });
+      }
+
+      if (typeof options.onNodeDoubleClick === "function") {
+        group.style.cursor = "pointer";
+        group.addEventListener("dblclick", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          state.selectedNodeId = node.task_id;
+          options.onNodeDoubleClick(node, { selectedNodeId: state.selectedNodeId });
           redraw();
         });
       }

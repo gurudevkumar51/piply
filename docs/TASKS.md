@@ -6,7 +6,7 @@ included in a resume retry; arbitrary Python callables still cannot be forcibly
 stopped. Task-level automatic retries remain planned. See the
 [release assessment](RELEASE_CHECK.md).
 
-A task is one executable unit inside a pipeline. This page covers the six task
+A task is one executable unit inside a pipeline. This page covers the seven task
 types and the keys that control how a task runs, fails, and reports.
 
 For the exhaustive key list with every alias, see
@@ -16,7 +16,7 @@ For the exhaustive key list with every alias, see
 
 ## Contents
 
-1. [The six types](#1-the-six-types)
+1. [The seven types](#1-the-seven-types)
 2. [Dependencies and order](#2-dependencies-and-order)
 3. [When a task fails](#3-when-a-task-fails)
 4. [Timeouts and cancellation](#4-timeouts-and-cancellation)
@@ -27,16 +27,26 @@ For the exhaustive key list with every alias, see
 
 ---
 
-## 1. The six types
+## 1. The seven types
 
 | Type | Runs | Key fields |
 | --- | --- | --- |
 | `python` | A Python script or callable | `path`, `call`, `args`, `kwargs`, `python` |
 | `cli` | A shell command | `command`, `path`, `shell`, `cwd` |
+| `sql` | Inline SQL or a workspace-relative `.sql` file | `query`, `sql_file`, `connection` |
 | `api` | An HTTP request | `url`, `method`, `headers`, `body`, `expected_status` |
 | `webhook` | An outbound webhook | `url`, `method`, `headers`, `body` |
 | `email` | Sends mail via the central SMTP settings | `to`, `subject`, `body` |
 | `ssh` | A command on a remote host | `host`, `command` |
+
+`type: sql` accepts **either** an inline `query:` (interpolated with pipeline
+variables) **or** a workspace-relative `sql_file:` (executed verbatim without
+`{var}` substitution). Multi-statement scripts execute inside one task
+transaction: statement failures or cancellations roll back uncommitted changes
+before the task fails, read queries capture bounded result metadata (`row_count`,
+`columns`, and up to 100 sample rows), and connection credentials are always
+redacted from logs, errors, and UI previews. Connections follow task override →
+deployment/pipeline default → template default → `pipeline_defaults`.
 
 ```yaml
 tasks:

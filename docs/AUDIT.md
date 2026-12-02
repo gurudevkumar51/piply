@@ -16,7 +16,7 @@ target id, and a JSON detail summary.
 
 | Action | Target / summary |
 | --- | --- |
-| `run.create` | New run; pipeline, trigger, selected task, parent run |
+| `run.create` | New run; pipeline, trigger, scheduled slot (`scheduled_for` / `early_launch`), selected task, parent run |
 | `run.retry` | Retry run; original run, retry mode, selected task |
 | `run.pause`, `run.resume`, `run.cancel`, `run.delete` | Run and pipeline id |
 | `pipeline.pause`, `pipeline.resume`, `pipeline.delete` | Pipeline id |

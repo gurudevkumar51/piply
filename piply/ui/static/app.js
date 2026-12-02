@@ -369,3 +369,67 @@ async function deletePipeline(pipelineId, redirectUrl = "/pipelines") {
 function copyText(value) {
   navigator.clipboard.writeText(value).catch(() => {});
 }
+
+let activeTaskSourceCode = "";
+
+async function openTaskSourceDrawer(url, fallbackTitle = "") {
+  const backdrop = document.getElementById("task-source-backdrop");
+  const drawer = document.getElementById("task-source-drawer");
+  const label = document.getElementById("task-source-label");
+  const title = document.getElementById("task-source-title");
+  const meta = document.getElementById("task-source-meta");
+  const badges = document.getElementById("task-source-badges");
+  const content = document.getElementById("task-source-content");
+  if (!backdrop || !drawer || !content) return;
+
+  activeTaskSourceCode = "";
+  if (label) label.textContent = "Task source";
+  if (title) title.textContent = fallbackTitle || "Loading...";
+  if (meta) meta.textContent = "";
+  if (badges) badges.innerHTML = "";
+  content.textContent = "Loading…";
+
+  backdrop.hidden = false;
+  drawer.classList.add("open");
+  drawer.setAttribute("aria-hidden", "false");
+  document.body.classList.add("drawer-open");
+
+  try {
+    const payload = await piplyRequest(url);
+    if (label) label.textContent = payload.label || "Task source";
+    if (title) title.textContent = payload.title || payload.task_id || fallbackTitle;
+    const details = payload.details || {};
+    const metaParts = [payload.task_id, payload.source_path, details.connection].filter(Boolean);
+    if (meta) meta.textContent = metaParts.join(" · ");
+    if (badges) {
+      const pills = [
+        payload.task_type ? `<span class="task-type-badge">${escapeHtml(payload.task_type)}</span>` : "",
+        payload.language ? `<span class="meta-pill tiny mono">${escapeHtml(payload.language)}</span>` : "",
+        details.callable ? `<span class="meta-pill tiny mono">${escapeHtml(details.callable)}</span>` : "",
+        details.shell ? `<span class="meta-pill tiny mono">${escapeHtml(details.shell)}</span>` : "",
+        payload.truncated ? '<span class="meta-pill tiny">truncated</span>' : "",
+      ].filter(Boolean);
+      badges.innerHTML = pills.join("");
+    }
+    activeTaskSourceCode = payload.code || "";
+    content.textContent = activeTaskSourceCode || "No source code available for this task.";
+  } catch (error) {
+    content.textContent = `Could not load task source: ${error.message}`;
+  }
+}
+
+function closeTaskSourceDrawer() {
+  const backdrop = document.getElementById("task-source-backdrop");
+  const drawer = document.getElementById("task-source-drawer");
+  if (!drawer) return;
+  drawer.classList.remove("open");
+  drawer.setAttribute("aria-hidden", "true");
+  if (backdrop) backdrop.hidden = true;
+  document.body.classList.remove("drawer-open");
+}
+
+function copyTaskSourceCode() {
+  if (activeTaskSourceCode) {
+    copyText(activeTaskSourceCode);
+  }
+}

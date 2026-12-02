@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import inspect
 import json
 import logging
@@ -52,14 +53,17 @@ from .notifications import NotificationError, build_alert, send_alert
 from .preview import PipelinePreview, build_pipeline_preview, unresolved_placeholders
 from .processes import is_process_alive
 from .retry import build_retry_plan
+from .scheduling import ensure_aware_utc
+from .secrets import MASKED, is_sensitive_name
 from .sensors import poll_api_sensor, poll_file_sensor, poll_sql_sensor, sensor_run_variables
+from .sql_adapters import mask_connection_secret, normalize_sql_connection, redact_connection_text
 from .store import RunConcurrencyLimitError, RunStore, ScheduledRunExistsError
 
 _RUNTIME_VARIABLE_PATTERN = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 # Task fields whose YAML form is a list but whose runtime form is a tuple.
 _TUPLE_TASK_FIELDS = {"args", "email_to"}
 # Task fields that must stay plain strings after re-rendering.
-_STRING_TASK_FIELDS = {"command", "url", "body", "email_subject", "email_body", "host", "user"}
+_STRING_TASK_FIELDS = {"command", "url", "body", "email_subject", "email_body", "host", "user", "query", "connection"}
 
 
 def _expand_runtime_value(value: object, variables: dict[str, str]) -> object:
@@ -189,7 +193,7 @@ class PipelineService:
             detail=detail,
         )
 
-    def _audit_run_created(self, run: RunRecord) -> None:
+    def _audit_run_created(self, run: RunRecord, *, early_launch: bool = False) -> None:
         self.record_audit(
             "run.retry" if run.retry_of else "run.create",
             "run",
@@ -200,6 +204,8 @@ class PipelineService:
                 for key, value in {
                     "pipeline_id": run.pipeline_id,
                     "trigger": run.trigger,
+                    "scheduled_for": None if run.scheduled_for is None else run.scheduled_for.isoformat(),
+                    "early_launch": True if early_launch else None,
                     "retry_of": run.retry_of,
                     "retry_mode": run.retry_mode,
                     "task_id": run.retry_task_id,
@@ -480,33 +486,56 @@ class PipelineService:
     def list_upcoming_pipelines(
         self,
         *,
-        minutes: int = 15,
+        limit: int = 5,
         now: datetime | None = None,
         pipeline_ids: set[str] | None = None,
     ) -> list[dict[str, object]]:
-        """List next schedule slots in the window, including held schedules."""
-        current = now or datetime.now(timezone.utc)
-        cutoff = current + timedelta(minutes=minutes)
+        """List the next active un-materialized schedule slots, at most one per pipeline."""
+        if limit < 1 or (pipeline_ids is not None and not pipeline_ids):
+            return []
+        current = ensure_aware_utc(now or datetime.now(timezone.utc))
+        paused_ids = self.store.list_paused_pipeline_ids()
+        candidate_ids = {
+            pipeline.pipeline_id
+            for pipeline in self.project.pipelines.values()
+            if pipeline.schedule is not None
+            and pipeline.enabled
+            and pipeline.pipeline_id not in paused_ids
+            and (pipeline_ids is None or pipeline.pipeline_id in pipeline_ids)
+        }
+        if not candidate_ids:
+            return []
+
+        materialized = self.store.list_upcoming_materialized_slots(since=current, pipeline_ids=candidate_ids)
         upcoming: list[dict[str, object]] = []
-        for pipeline in self.project.pipelines.values():
-            if pipeline_ids is not None and pipeline.pipeline_id not in pipeline_ids:
+        for pipeline_id in candidate_ids:
+            pipeline = self.project.pipelines[pipeline_id]
+            assert pipeline.schedule is not None
+            known_slots = materialized.get(pipeline_id, set())
+            cursor = current
+            slot: datetime | None = None
+            for _ in range(1024):
+                candidate = pipeline.schedule.next_after(cursor)
+                if candidate is None:
+                    break
+                candidate_utc = ensure_aware_utc(candidate)
+                if candidate_utc not in known_slots:
+                    slot = candidate_utc
+                    break
+                cursor = candidate_utc
+            if slot is None:
                 continue
-            if pipeline.schedule is None:
-                continue
-            slot = pipeline.schedule.next_after(current)
-            if slot is None or not current < slot <= cutoff:
-                continue
-            paused = self.store.is_pipeline_paused(pipeline.pipeline_id)
             upcoming.append(
                 {
                     "pipeline_id": pipeline.pipeline_id,
                     "pipeline_title": pipeline.title,
                     "scheduled_for": slot,
                     "label": self._format_next_run_label(slot, now=current),
-                    "state": "disabled" if not pipeline.enabled else "paused" if paused else "scheduled",
+                    "state": "scheduled",
                 }
             )
-        return sorted(upcoming, key=lambda item: (item["scheduled_for"], item["pipeline_id"]))
+        upcoming.sort(key=lambda item: (item["scheduled_for"], item["pipeline_id"]))
+        return upcoming[:limit]
 
     def _iter_due_schedule_slots(
         self,
@@ -1086,6 +1115,316 @@ class PipelineService:
             raise KeyError(f"No output captured for task '{task_id}' in run '{run_id}'")
         return output
 
+    def _display_source_path(self, path: Path) -> str:
+        """Render a source path relative to the workspace when inside it."""
+        workspace = self.project.workspace.resolve()
+        try:
+            return path.resolve().relative_to(workspace).as_posix()
+        except ValueError:
+            return str(path)
+
+    @staticmethod
+    def _read_bounded_source(path: Path, *, max_chars: int = 200_000) -> tuple[str, bool]:
+        """Read a UTF-8 source file safely up to a display cap."""
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if len(text) > max_chars:
+            return f"{text[:max_chars]}\n... [truncated]", True
+        return text, False
+
+    @staticmethod
+    def _scrub_task_text(text: str, task: TaskDefinition) -> str:
+        """Mask connection credentials, tokens, and sensitive env values from text."""
+        sanitized = redact_connection_text(text, task.connection)
+        if task.token and len(task.token) >= 4:
+            sanitized = sanitized.replace(task.token, MASKED)
+        if task.smtp_password and len(task.smtp_password) >= 4:
+            sanitized = sanitized.replace(task.smtp_password, MASKED)
+        for key, value in task.env.items():
+            if value and len(value) >= 4 and is_sensitive_name(key):
+                sanitized = sanitized.replace(value, MASKED)
+        return sanitized
+
+    def _describe_task_source(self, task: TaskDefinition) -> dict[str, object]:
+        """Build a safe source/code inspection payload for one task definition."""
+        truncated = False
+        source_path: str | None = None
+        details: dict[str, object] = {}
+
+        if task.task_type == "sql":
+            connection_label = mask_connection_secret(task.connection) or task.connection
+            details["connection"] = connection_label
+            if task.path is not None:
+                source_path = self._display_source_path(task.path)
+                try:
+                    raw_sql, truncated = self._read_bounded_source(task.path)
+                    code = self._scrub_task_text(raw_sql, task)
+                except OSError as exc:
+                    code = f"-- Could not read {source_path}: {exc}\n{task.command_preview}"
+                return {
+                    "task_id": task.task_id,
+                    "title": task.title,
+                    "task_type": task.task_type,
+                    "source_kind": "sql_file",
+                    "label": "SQL file",
+                    "language": "sql",
+                    "source_path": source_path,
+                    "code": code,
+                    "truncated": truncated,
+                    "details": details,
+                }
+            return {
+                "task_id": task.task_id,
+                "title": task.title,
+                "task_type": task.task_type,
+                "source_kind": "inline_sql",
+                "label": "Inline SQL query",
+                "language": "sql",
+                "source_path": None,
+                "code": self._scrub_task_text(task.query or task.command_preview, task),
+                "truncated": False,
+                "details": details,
+            }
+
+        if task.task_type == "python":
+            if task.call:
+                details["callable"] = task.call
+                callable_label = task.call.split("::", 1)[-1].split(":", 1)[-1]
+                module_path: Path | None = None
+                if "::" in task.call:
+                    raw_mod_path, _ = task.call.split("::", 1)
+                    candidate = Path(raw_mod_path)
+                    if not candidate.is_absolute():
+                        candidate = self.project.workspace / candidate
+                    if candidate.is_file():
+                        module_path = candidate
+                else:
+                    module_name = task.call.split(":", 1)[0] if ":" in task.call else task.call.rsplit(".", 1)[0]
+                    try:
+                        spec = importlib.util.find_spec(module_name)
+                    except (ImportError, ValueError, AttributeError):
+                        spec = None
+                    if spec is not None and spec.origin and spec.origin.endswith(".py"):
+                        candidate = Path(spec.origin)
+                        if candidate.is_file():
+                            module_path = candidate
+                if module_path is not None:
+                    source_path = self._display_source_path(module_path)
+                    try:
+                        raw_code, truncated = self._read_bounded_source(module_path)
+                        code = self._scrub_task_text(raw_code, task)
+                    except OSError:
+                        code = task.command_preview
+                else:
+                    code = task.command_preview
+                return {
+                    "task_id": task.task_id,
+                    "title": task.title,
+                    "task_type": task.task_type,
+                    "source_kind": "python_callable",
+                    "label": f"Python callable ({callable_label})",
+                    "language": "python",
+                    "source_path": source_path,
+                    "code": code,
+                    "truncated": truncated,
+                    "details": details,
+                }
+            if task.path is not None:
+                source_path = self._display_source_path(task.path)
+                details["python"] = task.python
+                details["args"] = [str(item) for item in task.args]
+                try:
+                    raw_code, truncated = self._read_bounded_source(task.path)
+                    code = self._scrub_task_text(raw_code, task)
+                except OSError as exc:
+                    code = f"# Could not read {source_path}: {exc}\n{task.command_preview}"
+                return {
+                    "task_id": task.task_id,
+                    "title": task.title,
+                    "task_type": task.task_type,
+                    "source_kind": "python_script",
+                    "label": "Python script",
+                    "language": "python",
+                    "source_path": source_path,
+                    "code": code,
+                    "truncated": truncated,
+                    "details": details,
+                }
+
+        if task.task_type == "cli":
+            if task.shell:
+                details["shell"] = task.shell
+            if task.cwd is not None:
+                details["cwd"] = self._display_source_path(task.cwd)
+            if task.path is not None:
+                source_path = self._display_source_path(task.path)
+                details["command"] = self._scrub_task_text(task.command_preview, task)
+                ext = task.path.suffix.lstrip(".").lower() or "shell"
+                try:
+                    raw_code, truncated = self._read_bounded_source(task.path)
+                    code = self._scrub_task_text(raw_code, task)
+                except OSError as exc:
+                    code = f"# Could not read {source_path}: {exc}\n{task.command_preview}"
+                return {
+                    "task_id": task.task_id,
+                    "title": task.title,
+                    "task_type": task.task_type,
+                    "source_kind": "cli_script",
+                    "label": f"CLI script ({task.path.name})",
+                    "language": ext,
+                    "source_path": source_path,
+                    "code": code,
+                    "truncated": truncated,
+                    "details": details,
+                }
+            return {
+                "task_id": task.task_id,
+                "title": task.title,
+                "task_type": task.task_type,
+                "source_kind": "cli_command",
+                "label": "CLI command",
+                "language": task.shell or "shell",
+                "source_path": None,
+                "code": self._scrub_task_text(task.command or task.command_preview, task),
+                "truncated": False,
+                "details": details,
+            }
+
+        if task.task_type in {"api", "webhook"}:
+            safe_url = mask_connection_secret(task.url) or task.url or ""
+            safe_headers: dict[str, str] = {}
+            for key, value in task.headers.items():
+                normalized_key = key.replace("-", "_")
+                if is_sensitive_name(key) or is_sensitive_name(normalized_key) or "cookie" in key.lower():
+                    safe_headers[key] = MASKED
+                else:
+                    safe_headers[key] = self._scrub_task_text(value, task)
+            if task.token and not any(key.lower() == "authorization" for key in safe_headers):
+                safe_headers["Authorization"] = f"Bearer {MASKED}"
+            body_text = ""
+            if task.body is not None:
+                scrubbed_body = self._scrub_task_text(task.body, task)
+                try:
+                    parsed_body = json.loads(scrubbed_body)
+                    body_text = json.dumps(parsed_body, indent=2, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    body_text = scrubbed_body
+            lines = [f"{task.method.upper()} {safe_url}"]
+            for key, value in safe_headers.items():
+                lines.append(f"{key}: {value}")
+            if body_text:
+                lines.append("")
+                lines.append(body_text)
+            details = {
+                "method": task.method.upper(),
+                "url": safe_url,
+                "headers": safe_headers,
+                "expected_status": list(task.expected_status),
+            }
+            if body_text:
+                details["body"] = body_text
+            return {
+                "task_id": task.task_id,
+                "title": task.title,
+                "task_type": task.task_type,
+                "source_kind": "http_request",
+                "label": f"{task.task_type.upper()} request",
+                "language": "http",
+                "source_path": None,
+                "code": "\n".join(lines),
+                "truncated": False,
+                "details": details,
+            }
+
+        if task.task_type == "email":
+            code = "\n".join(
+                [
+                    f"To: {', '.join(task.email_to) or '<none>'}",
+                    f"Subject: {self._scrub_task_text(task.email_subject or '', task)}",
+                    "",
+                    self._scrub_task_text(task.email_body or "", task),
+                ]
+            ).strip()
+            return {
+                "task_id": task.task_id,
+                "title": task.title,
+                "task_type": task.task_type,
+                "source_kind": "email",
+                "label": "Email message",
+                "language": "text",
+                "source_path": None,
+                "code": code,
+                "truncated": False,
+                "details": {"to": list(task.email_to), "subject": task.email_subject or ""},
+            }
+
+        if task.task_type == "ssh":
+            target = "@".join(part for part in [task.user, task.host] if part)
+            return {
+                "task_id": task.task_id,
+                "title": task.title,
+                "task_type": task.task_type,
+                "source_kind": "ssh",
+                "label": "SSH command",
+                "language": "shell",
+                "source_path": None,
+                "code": self._scrub_task_text(task.command or task.command_preview, task),
+                "truncated": False,
+                "details": {"target": target, "port": task.port},
+            }
+
+        return {
+            "task_id": task.task_id,
+            "title": task.title,
+            "task_type": task.task_type,
+            "source_kind": "preview",
+            "label": "Command or target",
+            "language": "text",
+            "source_path": None,
+            "code": self._scrub_task_text(task.command_preview, task),
+            "truncated": False,
+            "details": details,
+        }
+
+    def get_pipeline_task_source(self, pipeline_id: str, task_id: str) -> dict[str, object]:
+        """Return safe source/code inspection details for a pipeline task definition."""
+        pipeline = self.get_pipeline(pipeline_id)
+        if task_id not in pipeline.tasks:
+            raise KeyError(f"Unknown task '{task_id}' in pipeline '{pipeline_id}'")
+        return self._describe_task_source(pipeline.tasks[task_id])
+
+    def get_run_task_source(self, run_id: str, task_id: str) -> dict[str, object]:
+        """Return safe source/code inspection details for a task inside a stored run."""
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Unknown run '{run_id}'")
+        task_run = next((item for item in self.store.list_task_runs(run_id) if item.task_id == task_id), None)
+        if task_run is None:
+            raise KeyError(f"Unknown task '{task_id}' in run '{run_id}'")
+        pipeline = self.project.pipelines.get(run.pipeline_id)
+        if pipeline is not None and task_id in pipeline.tasks:
+            replay = self._replay_arguments(run_id)
+            effective_pipeline = self._clone_pipeline_with_command_overrides(
+                self._clone_pipeline_with_inherited_variables(
+                    pipeline,
+                    replay.get("inherited_variables"),  # type: ignore[arg-type]
+                    replay.get("inherited_env"),  # type: ignore[arg-type]
+                ),
+                replay.get("command_overrides"),  # type: ignore[arg-type]
+            )
+            return self._describe_task_source(effective_pipeline.tasks[task_id])
+        return {
+            "task_id": task_run.task_id,
+            "title": task_run.title,
+            "task_type": task_run.task_type,
+            "source_kind": "preview",
+            "label": "Recorded command preview",
+            "language": "text",
+            "source_path": None,
+            "code": task_run.command_preview,
+            "truncated": False,
+            "details": {},
+        }
+
     def _clone_pipeline_with_command_overrides(
         self,
         pipeline: PipelineDefinition,
@@ -1152,6 +1491,8 @@ class PipelineService:
                 merged_env = dict(expanded.get("env") or {})
                 merged_env.update(inherited_env)
                 expanded["env"] = merged_env
+            if task.task_type == "sql" and isinstance(expanded.get("connection"), str):
+                expanded["connection"] = normalize_sql_connection(expanded["connection"], self.project.workspace)
             updated_tasks[task_id] = replace(task, **expanded)
         return replace(pipeline, tasks=updated_tasks, variables=effective_variables)
 
@@ -1320,6 +1661,8 @@ class PipelineService:
         inherited_variables: dict[str, str] | None = None,
         inherited_env: dict[str, str] | None = None,
         actor: str | None = None,
+        allow_existing_slot: bool = True,
+        early_launch: bool = False,
     ) -> RunRecord:
         """Create and dispatch one new run for a pipeline.
 
@@ -1338,6 +1681,8 @@ class PipelineService:
             command_overrides,
         )
         if scheduled_for is not None and self.store.has_run_for_slot(pipeline_id, scheduled_for):
+            if not allow_existing_slot:
+                raise ScheduledRunExistsError("A run already exists for this scheduled slot.")
             existing = self.store.get_run_for_slot(pipeline_id, scheduled_for)
             if existing is not None:
                 return existing
@@ -1367,7 +1712,7 @@ class PipelineService:
                 ),
                 actor=actor,
             )
-            self._audit_run_created(run)
+            self._audit_run_created(run, early_launch=early_launch)
             if actor:
                 _LOGGER.info("Pipeline '%s' run %s by %s", pipeline.pipeline_id, trigger, actor)
             dispatch_context = dict(initial_context or {})
@@ -1387,12 +1732,70 @@ class PipelineService:
                 initial_context=dispatch_context,
             )
         except (ScheduledRunExistsError, sqlite3.IntegrityError):
-            if scheduled_for is not None:
+            if scheduled_for is not None and allow_existing_slot:
                 existing = self.store.get_run_for_slot(pipeline_id, scheduled_for)
                 if existing is not None:
                     return existing
             raise
         return self.store.get_run(run.run_id) or run
+
+    def launch_upcoming_schedule(
+        self,
+        pipeline_id: str,
+        scheduled_for: datetime,
+        *,
+        variables: dict[str, str] | None = None,
+        actor: str | None = None,
+        now: datetime | None = None,
+        allowed_pipeline_ids: set[str] | None = None,
+        limit: int = 5,
+    ) -> RunRecord:
+        """Start one currently previewed upcoming schedule slot immediately."""
+        self._ensure_accepting_new_work()
+        self.reconcile_runtime_health()
+        target_slot = ensure_aware_utc(scheduled_for)
+        pipeline = self.get_pipeline(pipeline_id)
+        if not pipeline.enabled:
+            raise ValueError(f"Pipeline '{pipeline_id}' is disabled and cannot be started.")
+        if self.store.is_pipeline_paused(pipeline_id):
+            raise ValueError(f"Pipeline '{pipeline_id}' is paused and cannot be started.")
+        if pipeline.schedule is None:
+            raise ValueError(f"Pipeline '{pipeline_id}' does not have a schedule.")
+
+        current = ensure_aware_utc(now or datetime.now(timezone.utc))
+        if target_slot <= current:
+            raise ValueError("This scheduled slot is no longer upcoming. Refresh the page and try again.")
+        if self.store.has_materialized_slot(pipeline_id, target_slot):
+            raise ScheduledRunExistsError(
+                f"Scheduled slot '{target_slot.isoformat()}' has already been started or queued."
+            )
+
+        preview = self.list_upcoming_pipelines(
+            limit=limit,
+            now=current,
+            pipeline_ids=None if allowed_pipeline_ids is None else set(allowed_pipeline_ids),
+        )
+        matched = next(
+            (item for item in preview if item["pipeline_id"] == pipeline_id and item["scheduled_for"] == target_slot),
+            None,
+        )
+        if matched is None:
+            if self.store.has_materialized_slot(pipeline_id, target_slot):
+                raise ScheduledRunExistsError(
+                    f"Scheduled slot '{target_slot.isoformat()}' has already been started or queued."
+                )
+            raise ValueError("This scheduled slot is not in the current upcoming preview. Refresh and try again.")
+
+        return self.trigger_pipeline(
+            pipeline_id,
+            trigger="schedule",
+            scheduled_for=target_slot,
+            wait=False,
+            inherited_variables=variables,
+            actor=actor,
+            allow_existing_slot=False,
+            early_launch=True,
+        )
 
     def trigger_task(
         self,

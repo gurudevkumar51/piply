@@ -34,7 +34,9 @@ def test_review_ci_cannot_trigger_staging_publication() -> None:
     workflows = ROOT / ".gitea" / "workflows"
     validation = yaml.load((workflows / "validate-pr.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
     release = yaml.load((workflows / "release.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    branch = "codex/release-v0.3.4-validation"
+    pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    version = pyproject["project"]["version"]
+    branch = f"codex/release-v{version}-validation"
     assert any(fnmatch.fnmatch(branch, pattern) for pattern in validation["on"]["push"]["branches"])
     assert not any(fnmatch.fnmatch(branch, pattern) for pattern in release["on"]["push"]["branches"])
     assert release["on"]["push"]["branches"] == ["staging"]

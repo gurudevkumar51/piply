@@ -5,7 +5,14 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 
 from piply.api.auth import get_service, require_admin, require_permission, visible_pipelines
-from piply.api.schemas import PipelineDetailResponse, PipelineResponse, RunResponse, TaskResponse, TriggerRunRequest
+from piply.api.schemas import (
+    PipelineDetailResponse,
+    PipelineResponse,
+    RunResponse,
+    TaskResponse,
+    TaskSourceResponse,
+    TriggerRunRequest,
+)
 from piply.core.store import RunConcurrencyLimitError
 
 router = APIRouter(prefix="/api/pipelines", tags=["pipelines"])
@@ -126,6 +133,18 @@ def get_pipeline_task(request: Request, pipeline_id: str, task_id: str) -> TaskR
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return TaskResponse.from_definition(task)
+
+
+@router.get("/{pipeline_id}/tasks/{task_id}/source", response_model=TaskSourceResponse)
+def get_pipeline_task_source(request: Request, pipeline_id: str, task_id: str) -> TaskSourceResponse:
+    """Return safe SQL/script/request source inspection details for one task."""
+    require_permission(request, "view", pipeline_id)
+    service = get_service(request)
+    try:
+        payload = service.get_pipeline_task_source(pipeline_id, task_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return TaskSourceResponse(**payload)
 
 
 @router.post("/{pipeline_id}/tasks/{task_id}/run", response_model=RunResponse)

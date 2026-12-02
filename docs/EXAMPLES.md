@@ -546,8 +546,60 @@ reason, rather than crashing the scheduler.
 
 ### From a task
 
-Tasks are ordinary processes, so use whatever client you already use. Piply's
-job is to supply the credentials safely:
+Use `type: sql` directly when a pipeline step executes SQL against an external
+database or SQLite file:
+
+```yaml
+connections:
+  warehouse: sqlite:///warehouse.db
+  reporting: sqlite:///reporting.db
+
+pipelines:
+  daily_rollup:
+    variables:
+      batch_id: batch-2026-12-01
+    connection: "@warehouse"         # pipeline default connection
+    tasks:
+      # Multi-statement inline query runs in one explicit transaction (interpolates {batch_id})
+      prepare_stage:
+        type: sql
+        query: |
+          CREATE TABLE IF NOT EXISTS stg_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            batch_id TEXT NOT NULL
+          );
+          INSERT INTO stg_events (batch_id) VALUES ('{batch_id}');
+          SELECT COUNT(*) AS row_count FROM stg_events WHERE batch_id = '{batch_id}';
+
+      # Workspace-relative SQL file runs verbatim (no {var} substitution)
+      publish_rollup:
+        type: sql
+        sql_file: sql/reporting_rollup.sql
+        connection: "@reporting"     # task-level override
+        depends_on: [prepare_stage]
+```
+
+And across templates and deployments, set a shared connection on the template
+and override it per deployment when needed:
+
+```yaml
+pipeline_templates:
+  tenant_sql:
+    connection: "@shared_warehouse"
+    tasks:
+      refresh:
+        type: sql
+        sql_file: sql/refresh_tenant.sql
+
+pipeline_deployments:
+  acme_sql:
+    template: tenant_sql             # inherits @shared_warehouse
+  dedicated_tenant_sql:
+    template: tenant_sql
+    connection: {secret: DEDICATED_DSN}   # replaces the inherited connection cleanly
+```
+
+And for Python/dbt processes that manage their own pooling and ORMs:
 
 ```yaml
 secrets:
@@ -566,9 +618,6 @@ pipelines:
         command: dbt run --project-dir warehouse
         depends_on: [load]
 ```
-
-This is the right layer for it: your task already has the connection pooling,
-migrations, and typing it needs, and Piply stays free of database drivers.
 
 ---
 

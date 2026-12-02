@@ -37,6 +37,7 @@ from .notifications import (
 )
 from .scheduling import CronSchedule, IntervalSchedule, ScheduleError, parse_interval
 from .secrets import load_secret_values, secret_env_aliases
+from .sql_adapters import normalize_sql_connection
 
 
 class ConfigError(ValueError):
@@ -220,7 +221,23 @@ _FILE_DEFAULT_TARGETS = ("pipelines", "jobs", "pipeline_deployments")
 _FILE_TAGS_KEY = "_file_tags"
 _FILE_NOTIFICATIONS_KEY = "_file_notifications"
 _FILE_VARIABLES_KEY = "_file_variables"
+_FILE_CONNECTION_KEY = "_file_connection"
 _FILE_SOURCE_KEY = "_file_source"
+_CONNECTION_CONFIG_KEYS = (
+    "connection",
+    "connection_ref",
+    "connection_name",
+    "connection_id",
+    "connection_env",
+    "database_url",
+    "dsn",
+    "database",
+)
+
+
+def _extract_connection_block(raw_mapping: dict[str, Any]) -> dict[str, Any]:
+    """Return any connection-selecting keys present on a config block."""
+    return {key: copy.deepcopy(raw_mapping[key]) for key in _CONNECTION_CONFIG_KEYS if raw_mapping.get(key) is not None}
 
 
 def _apply_file_defaults(document: dict[str, Any], source: Path, root: Path) -> None:
@@ -246,7 +263,7 @@ def _apply_file_defaults(document: dict[str, Any], source: Path, root: Path) -> 
     where = f"'{_display_path(source, root)}' pipeline_defaults"
     if not isinstance(raw_defaults, dict):
         raise ConfigError(f"{where} must be a mapping")
-    supported = ("tags", "variables", "notifications")
+    supported = ("tags", "variables", "notifications", *_CONNECTION_CONFIG_KEYS)
     for key in raw_defaults:
         if key not in supported:
             raise ConfigError(f"{where} supports only {', '.join(repr(item) for item in supported)}, not '{key}'")
@@ -254,11 +271,12 @@ def _apply_file_defaults(document: dict[str, Any], source: Path, root: Path) -> 
     tags = tuple(str(tag) for tag in _ensure_list(raw_defaults.get("tags"), f"{where}.tags"))
     notifications = raw_defaults.get("notifications")
     variables = raw_defaults.get("variables")
+    file_connection = _extract_connection_block(raw_defaults)
     if variables is not None:
         # Validated here so a malformed block names its own file, rather than
         # failing later against whichever pipeline happened to be built first.
         _ensure_mapping(variables, f"{where}.variables")
-    if tags == () and notifications is None and variables is None:
+    if tags == () and notifications is None and variables is None and not file_connection:
         return
 
     stamped = False
@@ -277,6 +295,8 @@ def _apply_file_defaults(document: dict[str, Any], source: Path, root: Path) -> 
                 entry[_FILE_NOTIFICATIONS_KEY] = notifications
             if variables is not None:
                 entry[_FILE_VARIABLES_KEY] = variables
+            if file_connection:
+                entry[_FILE_CONNECTION_KEY] = copy.deepcopy(file_connection)
     if not stamped:
         raise ConfigError(f"{where} is set but this file declares no pipelines or deployments for it to apply to.")
 
@@ -393,13 +413,45 @@ def _ensure_list(value: Any, label: str) -> list[Any]:
     return value
 
 
+def _clear_overridden_connection_keys(target: dict[str, Any], override: dict[str, Any]) -> None:
+    """Drop inherited connection aliases when an override specifies its own connection."""
+    if any(override.get(key) is not None for key in _CONNECTION_CONFIG_KEYS):
+        for key in _CONNECTION_CONFIG_KEYS:
+            target.pop(key, None)
+
+
+def _merge_component_mapping(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Merge a task or sensor block while treating connection fields as atomic overrides."""
+    merged = copy.deepcopy(base)
+    _clear_overridden_connection_keys(merged, override)
+    for key, value in override.items():
+        if key == "connection":
+            merged[key] = copy.deepcopy(value)
+        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge_mapping(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
 def _deep_merge_mapping(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     """Deep-merge deployment overrides into a pipeline template."""
     merged = copy.deepcopy(base)
+    _clear_overridden_connection_keys(merged, override)
     for key, value in override.items():
         if key in {"template", "pipeline_template"}:
             continue
-        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+        if key == "connection":
+            merged[key] = copy.deepcopy(value)
+        elif key in {"tasks", "sensors"} and isinstance(value, dict) and isinstance(merged.get(key), dict):
+            nested = copy.deepcopy(merged[key])
+            for child_id, child_override in value.items():
+                if isinstance(child_override, dict) and isinstance(nested.get(child_id), dict):
+                    nested[child_id] = _merge_component_mapping(nested[child_id], child_override)
+                else:
+                    nested[child_id] = copy.deepcopy(child_override)
+            merged[key] = nested
+        elif isinstance(value, dict) and isinstance(merged.get(key), dict):
             merged[key] = _deep_merge_mapping(merged[key], value)
         else:
             merged[key] = copy.deepcopy(value)
@@ -857,11 +909,17 @@ def _parse_sftp_location(value: str) -> dict[str, object]:
     }
 
 
+def _has_connection_override(raw_block: dict[str, Any] | None) -> bool:
+    """Return whether a config mapping declares any SQL connection field."""
+    return isinstance(raw_block, dict) and any(raw_block.get(key) is not None for key in _CONNECTION_CONFIG_KEYS)
+
+
 def _resolve_connection_value(
     raw_value: Any,
     *,
     env_values: dict[str, str],
     connections: dict[str, str],
+    label: str = "connection",
 ) -> str | None:
     """Resolve a SQL connection value from env, secrets, or global connections."""
     if raw_value in (None, "", False):
@@ -876,12 +934,20 @@ def _resolve_connection_value(
             secret_key = str(raw_value["secret"])
             return env_values.get(f"secret:{secret_key}") or env_values.get(f"secret.{secret_key}")
         if raw_value.get("ref") is not None:
-            return connections.get(str(raw_value["ref"]))
+            ref_name = _expand_string(str(raw_value["ref"]), env_values)
+            resolved = connections.get(ref_name)
+            if resolved is None:
+                raise ConfigError(f"{label} references unknown connection '{ref_name}'")
+            return resolved
         return None
 
     value = _expand_string(str(raw_value), env_values)
     if value.startswith("@"):
-        return connections.get(value[1:])
+        ref_name = value[1:]
+        resolved = connections.get(ref_name)
+        if resolved is None:
+            raise ConfigError(f"{label} references unknown connection '{ref_name}'")
+        return resolved
     return value
 
 
@@ -898,6 +964,7 @@ def _parse_connections(raw_value: Any, env_values: dict[str, str]) -> dict[str, 
             raw_connection,
             env_values=env_values,
             connections=connections,
+            label=f"Connection '{connection_id}'",
         )
         if connection_value:
             connections[str(connection_id)] = connection_value
@@ -906,24 +973,70 @@ def _parse_connections(raw_value: Any, env_values: dict[str, str]) -> dict[str, 
 
 def _normalize_sensor_connection(connection: str | None, workspace: Path) -> str | None:
     """Resolve relative sqlite connection strings against the project workspace."""
-    if not connection:
-        return connection
-    parsed = urlparse(connection)
-    if parsed.scheme.lower() not in {"sqlite", "sqlite3", "sqlite+pysqlite"}:
-        return connection
-    raw_path = parsed.path or parsed.netloc
-    if not raw_path:
-        return connection
-    if raw_path in {":memory:", "/:memory:"}:
-        return f"{parsed.scheme}:///:memory:"
-    if raw_path.startswith("/") and not raw_path.startswith("//"):
-        raw_path = raw_path[1:]
-    if raw_path.startswith("//"):
-        raw_path = raw_path[1:]
-    candidate = Path(raw_path)
-    if not candidate.is_absolute():
-        candidate = (workspace / candidate).resolve()
-    return f"{parsed.scheme}:///{candidate.as_posix()}"
+    return normalize_sql_connection(connection, workspace)
+
+
+def _resolve_sql_target(
+    raw_block: dict[str, Any],
+    *,
+    label: str,
+    workspace: Path,
+    env_values: dict[str, str],
+    connections: dict[str, str],
+    allow_path_for_database: bool = False,
+) -> tuple[str | None, Path | None]:
+    """Resolve a SQL DSN and optional SQLite file path using unified sensor rules."""
+    raw_connection = raw_block.get("connection")
+    if raw_connection is None:
+        raw_connection = raw_block.get("database_url")
+    if raw_connection is None:
+        raw_connection = raw_block.get("dsn")
+
+    connection_value: str | None = None
+    if raw_connection is not None:
+        connection_value = _resolve_connection_value(
+            raw_connection,
+            env_values=env_values,
+            connections=connections,
+            label=label,
+        )
+    else:
+        raw_ref = raw_block.get("connection_ref") or raw_block.get("connection_name") or raw_block.get("connection_id")
+        if raw_ref is not None:
+            ref_name = _expand_string(str(raw_ref), env_values)
+            connection_value = connections.get(ref_name)
+            if connection_value is None:
+                raise ConfigError(f"{label} references unknown connection '{ref_name}'")
+        elif raw_block.get("connection_env") is not None:
+            env_key = _expand_string(str(raw_block["connection_env"]), env_values)
+            connection_value = env_values.get(env_key)
+
+    connection_value = _normalize_sensor_connection(
+        None if connection_value is None else _expand_string(str(connection_value), env_values),
+        workspace,
+    )
+
+    database_value = raw_block.get("database") or (raw_block.get("path") if allow_path_for_database else None)
+    database_path: Path | None = None
+    if database_value is not None:
+        expanded_db = _expand_string(str(database_value), env_values)
+        if expanded_db in {":memory:", "/:memory:"}:
+            database_path = Path(":memory:")
+        else:
+            database_path = _resolve_path(expanded_db, workspace, env_values)
+
+    return connection_value, database_path
+
+
+def _sql_dsn_from_target(connection_value: str | None, database_path: Path | None) -> str | None:
+    """Return one concrete DSN string from a resolved SQL connection or SQLite file path."""
+    if connection_value:
+        return connection_value
+    if database_path is None:
+        return None
+    if str(database_path) == ":memory:":
+        return "sqlite:///:memory:"
+    return f"sqlite:///{database_path.as_posix()}"
 
 
 def _parse_sensors(
@@ -1051,35 +1164,19 @@ def _parse_sensors(
             )
             continue
 
-        connection_value = raw_sensor.get("connection") or raw_sensor.get("database_url") or raw_sensor.get("dsn")
-        connection_ref = (
-            raw_sensor.get("connection_ref") or raw_sensor.get("connection_name") or raw_sensor.get("connection_id")
+        connection_value, database_path = _resolve_sql_target(
+            raw_sensor,
+            label=f"Pipeline '{pipeline_id}' sensor '{sensor_id}'",
+            workspace=workspace,
+            env_values=env_values,
+            connections=connections,
+            allow_path_for_database=True,
         )
-        if connection_value is not None and str(connection_value).startswith("@"):
-            connection_ref = str(connection_value)[1:]
-            connection_value = None
-        if connection_value is None and connection_ref is not None:
-            connection_value = connections.get(str(connection_ref))
-            if connection_value is None:
-                raise ConfigError(
-                    f"Pipeline '{pipeline_id}' sensor '{sensor_id}' references unknown connection '{connection_ref}'"
-                )
-        connection_env = raw_sensor.get("connection_env")
-        if connection_value is None and connection_env is not None:
-            connection_value = env_values.get(str(connection_env))
-        connection_value = _normalize_sensor_connection(
-            None if connection_value is None else _expand_string(str(connection_value), env_values),
-            workspace,
-        )
-        database_value = raw_sensor.get("database") or raw_sensor.get("path")
         table = raw_sensor.get("table")
-        if (not connection_value and not database_value) or not table:
+        if (not connection_value and database_path is None) or not table:
             raise ConfigError(
                 f"Pipeline '{pipeline_id}' sensor '{sensor_id}' requires connection or database and table for sql_sensor"
             )
-        database_path = None
-        if database_value is not None:
-            database_path = _resolve_path(str(database_value), workspace, env_values)
         sensors[sensor_id] = SensorDefinition(
             sensor_id=sensor_id,
             sensor_type="sql_sensor",
@@ -1197,6 +1294,9 @@ def _parse_task(
     default_python: str,
     inherited_env: dict[str, str],
     env_values: dict[str, str],
+    connections: dict[str, str] | None = None,
+    pipeline_connection: str | None = None,
+    pipeline_connection_template: str | None = None,
 ) -> TaskDefinition:
     """Parse one task block into a runtime definition."""
     if not TASK_ID_PATTERN.match(task_id):
@@ -1206,7 +1306,7 @@ def _parse_task(
 
     raw_task_type = str(raw_task.get("type") or "python").lower()
     task_type = "python" if raw_task_type == "python_call" else raw_task_type
-    if task_type not in {"python", "cli", "api", "ssh", "email", "webhook"}:
+    if task_type not in {"python", "cli", "api", "ssh", "email", "webhook", "sql"}:
         raise ConfigError(f"Pipeline '{pipeline_id}' task '{task_id}' uses unsupported type '{raw_task_type}'")
 
     title = _expand_string(
@@ -1245,6 +1345,20 @@ def _parse_task(
         for key in ("command", "args", "kwargs", "url", "body", "headers", "subject", "to", "host", "user")
         if key in raw_task and raw_task[key] is not None
     }
+    if raw_task.get("query") is not None:
+        variable_templates["query"] = _expand_env_only(str(raw_task["query"]), env_values)
+    if raw_task.get("connection") is not None and isinstance(raw_task["connection"], str):
+        # Preserve {var} placeholders after env/secret resolution, unless it's an @connection ref.
+        conn_text = raw_task["connection"].strip()
+        if not conn_text.startswith("@") and BRACE_TOKEN_PATTERN.search(conn_text):
+            variable_templates["connection"] = _expand_env_only(conn_text, env_values)
+    elif (
+        task_type == "sql"
+        and not _has_connection_override(raw_task)
+        and pipeline_connection_template
+        and BRACE_TOKEN_PATTERN.search(pipeline_connection_template)
+    ):
+        variable_templates["connection"] = pipeline_connection_template
     if "subject" in variable_templates:
         variable_templates["email_subject"] = variable_templates.pop("subject")
     if "body" in variable_templates and task_type == "email":
@@ -1485,6 +1599,75 @@ def _parse_task(
             variable_templates=variable_templates,
         )
 
+    if task_type == "sql":
+        raw_query = raw_task.get("query")
+        raw_sql_file = raw_task.get("sql_file")
+        if raw_query is not None and raw_sql_file is not None:
+            raise ConfigError(
+                f"Pipeline '{pipeline_id}' task '{task_id}' cannot define both 'query' and 'sql_file' for sql tasks"
+            )
+        if raw_query is None and raw_sql_file is None:
+            raise ConfigError(
+                f"Pipeline '{pipeline_id}' task '{task_id}' requires either 'query' or 'sql_file' for sql tasks"
+            )
+
+        query_text: str | None = None
+        sql_path: Path | None = None
+        if raw_query is not None:
+            query_text = _expand_string(str(raw_query), env_values)
+            if not query_text.strip():
+                raise ConfigError(f"Pipeline '{pipeline_id}' task '{task_id}' query cannot be empty")
+        else:
+            if not str(raw_sql_file).strip():
+                raise ConfigError(f"Pipeline '{pipeline_id}' task '{task_id}' sql_file cannot be empty")
+            sql_path = _resolve_path(str(raw_sql_file), workspace, env_values)
+            if sql_path is None or not sql_path.is_file():
+                raise ConfigError(
+                    f"Pipeline '{pipeline_id}' task '{task_id}' points to a missing sql_file: {raw_sql_file}"
+                )
+
+        if _has_connection_override(raw_task):
+            conn_str, db_path = _resolve_sql_target(
+                raw_task,
+                label=f"Pipeline '{pipeline_id}' task '{task_id}'",
+                workspace=workspace,
+                env_values=env_values,
+                connections=connections or {},
+                allow_path_for_database=False,
+            )
+            effective_connection = _sql_dsn_from_target(conn_str, db_path)
+        else:
+            effective_connection = pipeline_connection
+
+        if not effective_connection:
+            raise ConfigError(
+                f"Pipeline '{pipeline_id}' task '{task_id}' requires a connection "
+                "(set task 'connection' or pipeline 'connection')"
+            )
+
+        return TaskDefinition(
+            task_id=task_id,
+            title=title,
+            task_type="sql",
+            description=description,
+            depends_on=depends_on,
+            on_upstream_failure=on_upstream_failure,
+            enabled=enabled,
+            priority=priority,
+            timeout_seconds=timeout_seconds,
+            kill_grace_period_seconds=kill_grace_period_seconds,
+            run_if=None if run_if is None else _expand_env_only(str(run_if), env_values),
+            artifact_paths=artifact_paths,
+            allow_failure=allow_failure,
+            alert_on_failure=alert_on_failure,
+            path=sql_path,
+            cwd=_resolve_path(raw_task.get("cwd"), workspace, env_values),
+            connection=effective_connection,
+            query=query_text,
+            env=task_env,
+            variable_templates=variable_templates,
+        )
+
     host = raw_task.get("host")
     if not host:
         raise ConfigError(f"Pipeline '{pipeline_id}' task '{task_id}' requires host for ssh tasks")
@@ -1692,6 +1875,32 @@ def load_project(
                 )
             )
 
+        connection_env_values = dict(pipeline_values)
+        connection_env_values.update(pipeline_env)
+        pipeline_connection_source = (
+            raw_pipeline if _has_connection_override(raw_pipeline) else raw_pipeline.get(_FILE_CONNECTION_KEY)
+        )
+        pipeline_connection: str | None = None
+        pipeline_connection_template: str | None = None
+        if _has_connection_override(pipeline_connection_source):
+            assert isinstance(pipeline_connection_source, dict)
+            raw_pipeline_conn = pipeline_connection_source.get("connection")
+            if isinstance(raw_pipeline_conn, str) and not raw_pipeline_conn.strip().startswith("@"):
+                expanded_tmpl = _expand_env_only(raw_pipeline_conn.strip(), connection_env_values)
+                if BRACE_TOKEN_PATTERN.search(expanded_tmpl):
+                    pipeline_connection_template = expanded_tmpl
+            conn_str, db_path = _resolve_sql_target(
+                pipeline_connection_source,
+                label=f"Pipeline '{pipeline_id}'",
+                workspace=workspace,
+                env_values=connection_env_values,
+                connections=connections,
+                allow_path_for_database=False,
+            )
+            pipeline_connection = _sql_dsn_from_target(conn_str, db_path)
+            if not pipeline_connection:
+                raise ConfigError(f"Pipeline '{pipeline_id}' declares a connection that resolved to empty")
+
         raw_tasks = raw_pipeline.get("tasks")
         if raw_tasks is None:
             raw_tasks = _build_single_task_pipeline(raw_pipeline)
@@ -1735,7 +1944,10 @@ def load_project(
                 workspace=workspace,
                 default_python=default_python,
                 inherited_env=pipeline_env,
-                env_values=pipeline_values | task_spec.variables,
+                env_values=connection_env_values | task_spec.variables,
+                connections=connections,
+                pipeline_connection=pipeline_connection,
+                pipeline_connection_template=pipeline_connection_template,
             )
             task.template_id = task_spec.template_id if task_spec.template_id != task_spec.runtime_id else None
             task.entity_key = task_spec.entity_key
@@ -1790,6 +2002,7 @@ def load_project(
             description=description,
             tasks=tasks,
             variables=pipeline_variables,
+            connection=pipeline_connection,
             template_id=None if raw_pipeline.get("_template_id") is None else str(raw_pipeline.get("_template_id")),
             deployment_id=None
             if raw_pipeline.get("_deployment_id") is None

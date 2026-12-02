@@ -10,6 +10,7 @@ import logging
 import os
 import queue
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -23,6 +24,7 @@ from pathlib import Path
 
 from piply.core.context import RuntimeTaskContext
 from piply.core.models import TaskDefinition
+from piply.core.sql_adapters import execute_sql_script, mask_connection_secret, redact_connection_text
 from piply.core.store import RunStore
 
 #: Per-thread capture buffers, consulted by the proxy installed on `sys.stdout`
@@ -384,6 +386,9 @@ class TaskRunner:
 
         if task.task_type == "ssh":
             return self._run_ssh_task(task)
+
+        if task.task_type == "sql":
+            return self._run_sql_task(task)
 
         return TaskExecutionResult(status="failed", error=f"Unsupported task type {task.task_type}")
 
@@ -831,3 +836,120 @@ class TaskRunner:
             timeout_seconds=task.timeout_seconds,
             kill_grace_period_seconds=task.kill_grace_period_seconds,
         )
+
+    def _interrupt_sql_connection(self, connection: object | None) -> None:
+        """Best-effort abort for an active database connection during timeout or cancellation."""
+        if connection is None:
+            return
+        if isinstance(connection, sqlite3.Connection):
+            try:
+                connection.interrupt()
+            except Exception:
+                pass
+            return
+        cancel = getattr(connection, "cancel", None)
+        if callable(cancel):
+            try:
+                cancel()
+            except Exception:
+                pass
+        try:
+            connection.close()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _run_sql_task(self, task: TaskDefinition) -> TaskExecutionResult:
+        """Execute an inline SQL query or SQL file inside a task transaction."""
+        if not task.connection:
+            message = "SQL task has no resolved database connection."
+            self.emit(message, task_id=task.task_id)
+            return TaskExecutionResult(status="failed", error=message)
+
+        try:
+            if task.path is not None:
+                sql_text = task.path.read_text(encoding="utf-8")
+            else:
+                sql_text = task.query or ""
+        except OSError as exc:
+            message = redact_connection_text(f"Could not read sql_file '{task.path}': {exc}", task.connection)
+            self.emit(message, task_id=task.task_id)
+            return TaskExecutionResult(status="failed", error=message)
+
+        target_label = mask_connection_secret(task.connection) or task.connection
+        self.emit(f"Executing SQL against {target_label}", task_id=task.task_id)
+
+        box: dict[str, object] = {}
+        conn_lock = threading.Lock()
+        active_conn: dict[str, object | None] = {"conn": None}
+
+        def _track_conn(conn: object) -> None:
+            with conn_lock:
+                active_conn["conn"] = conn
+
+        def _worker() -> None:
+            try:
+                box["result"] = execute_sql_script(
+                    task.connection,
+                    sql_text,
+                    is_cancelled=self.is_cancelled,
+                    on_connection_open=_track_conn,
+                )
+            except BaseException as exc:  # noqa: BLE001 - reported through TaskExecutionResult
+                box["error"] = exc
+
+        worker = threading.Thread(target=_worker, daemon=True, name=f"piply-sql-{task.task_id}")
+        worker.start()
+        deadline = None if task.timeout_seconds is None else time.monotonic() + task.timeout_seconds
+
+        while worker.is_alive():
+            if self.is_cancelled and self.is_cancelled():
+                with conn_lock:
+                    self._interrupt_sql_connection(active_conn["conn"])
+                worker.join(timeout=1.0)
+                self.emit("Task cancelled.", task_id=task.task_id)
+                return TaskExecutionResult(status="cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                with conn_lock:
+                    self._interrupt_sql_connection(active_conn["conn"])
+                worker.join(timeout=1.0)
+                message = f"Task timed out after {task.timeout_seconds} seconds."
+                self.emit(message, task_id=task.task_id)
+                return TaskExecutionResult(status="timed_out", exit_code=None, error=message)
+            worker.join(timeout=0.1)
+
+        if self.is_cancelled and self.is_cancelled():
+            self.emit("Task cancelled.", task_id=task.task_id)
+            return TaskExecutionResult(status="cancelled")
+
+        error = box.get("error")
+        if isinstance(error, InterruptedError):
+            self.emit("Task cancelled.", task_id=task.task_id)
+            return TaskExecutionResult(status="cancelled")
+        if isinstance(error, BaseException):
+            message = redact_connection_text(_describe_exception(error), task.connection)
+            self.emit(redact_connection_text(_task_traceback(error), task.connection), task_id=task.task_id)
+            return TaskExecutionResult(status="failed", error=message)
+
+        summary = box.get("result")
+        if not isinstance(summary, dict):
+            message = "SQL task completed without a result summary."
+            self.emit(message, task_id=task.task_id)
+            return TaskExecutionResult(status="failed", error=message)
+
+        statements = summary.get("statements_executed", 0)
+        row_count = summary.get("row_count", 0)
+        columns = summary.get("columns") or []
+        rows = summary.get("rows") or []
+        truncated = bool(summary.get("truncated"))
+        self.emit(
+            f"SQL completed cleanly ({statements} statement(s), row_count={row_count}).",
+            task_id=task.task_id,
+        )
+        if columns:
+            self.emit(f"Columns ({len(columns)}): {', '.join(str(col) for col in columns)}", task_id=task.task_id)
+        if rows:
+            preview_lines = json.dumps(rows[:10], ensure_ascii=False)
+            self.emit(f"Sample rows ({len(rows)} returned): {preview_lines}", task_id=task.task_id)
+        if truncated:
+            self.emit("Result rows truncated to preview limit.", task_id=task.task_id)
+        return TaskExecutionResult(status="success", exit_code=0, output=summary)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -14,8 +14,9 @@ from typer.testing import CliRunner
 from piply.api.app import create_app
 from piply.cli.main import app
 from piply.core.auth import issue_session, read_session
+from piply.core.scheduler import PipelineScheduler
 from piply.core.service import PipelineService
-from piply.core.store import RunStore
+from piply.core.store import RunConcurrencyLimitError, RunStore, ScheduledRunExistsError
 from piply.engine.task_runner import TaskExecutionResult, TaskRunner
 
 
@@ -297,65 +298,304 @@ def test_password_change_revokes_old_sessions(tmp_path: Path) -> None:
 SCHEDULE_CONFIG = """version: '1'
 workspace: .
 pipelines:
-  near:
+  first_job:
     tags: [daily]
-    schedule: {cron: '10 * * * *'}
-    tasks: {t: {type: cli, command: echo near}}
-  boundary:
-    schedule: {cron: '15 * * * *'}
-    tasks: {t: {type: cli, command: echo boundary}}
-  far:
-    schedule: {cron: '16 * * * *'}
-    tasks: {t: {type: cli, command: echo far}}
-  held:
     schedule: {cron: '5 * * * *'}
+    tasks: {t: {type: cli, command: echo first}}
+  held:
+    tags: [daily]
+    schedule: {cron: '6 * * * *'}
     tasks: {t: {type: cli, command: echo held}}
   disabled:
     enabled: false
     schedule: {cron: '8 * * * *'}
     tasks: {t: {type: cli, command: echo disabled}}
+  second_job:
+    tags: [daily]
+    schedule: {cron: '10 * * * *'}
+    tasks: {t: {type: cli, command: echo second}}
+  third_job:
+    schedule: {cron: '15 * * * *'}
+    tasks: {t: {type: cli, command: echo third}}
+  fourth_job:
+    schedule: {cron: '20 * * * *'}
+    tasks: {t: {type: cli, command: echo fourth}}
+  fifth_job:
+    schedule: {cron: '30 14 * * *'}
+    tasks: {t: {type: cli, command: echo fifth}}
+  sixth_job:
+    schedule: {cron: '0 4 * * *'}
+    tasks: {t: {type: cli, command: echo sixth}}
   manual:
     tasks: {t: {type: cli, command: echo manual}}
 """
 
 
-def test_upcoming_window_boundaries_and_states(tmp_path: Path) -> None:
+def test_upcoming_top_five_excludes_paused_disabled_and_materialized(tmp_path: Path) -> None:
     config = tmp_path / "piply.yaml"
     config.write_text(SCHEDULE_CONFIG, encoding="utf-8")
     service = PipelineService(config_path=config)
     service.set_pipeline_paused("held", True)
     now = datetime(2026, 10, 2, 12, 0, tzinfo=timezone.utc)
     upcoming = service.list_upcoming_pipelines(now=now)
-    assert [item["pipeline_id"] for item in upcoming] == ["held", "disabled", "near", "boundary"]
-    assert [item["state"] for item in upcoming] == ["paused", "disabled", "scheduled", "scheduled"]
-    assert [item["pipeline_id"] for item in service.list_upcoming_pipelines(now=now, pipeline_ids={"near"})] == ["near"]
+
+    assert [item["pipeline_id"] for item in upcoming] == [
+        "first_job",
+        "second_job",
+        "third_job",
+        "fourth_job",
+        "fifth_job",
+    ]
+    assert all(item["state"] == "scheduled" for item in upcoming)
+    assert [item["pipeline_id"] for item in service.list_upcoming_pipelines(now=now, pipeline_ids={"sixth_job"})] == [
+        "sixth_job"
+    ]
     assert service.list_upcoming_pipelines(now=now, pipeline_ids=set()) == []
 
+    # Materializing a pipeline's next slot removes it from that slot and moves to its next slot.
+    first_slot = datetime(2026, 10, 2, 12, 5, tzinfo=timezone.utc)
+    service.store.create_run(service.get_pipeline("first_job"), trigger="schedule", scheduled_for=first_slot)
+    shifted = service.list_upcoming_pipelines(now=now)
+    first_entry = next(item for item in shifted if item["pipeline_id"] == "first_job")
+    assert first_entry["scheduled_for"] == datetime(2026, 10, 2, 13, 5, tzinfo=timezone.utc)
 
-def test_upcoming_ui_respects_visibility_and_filters(tmp_path: Path, monkeypatch) -> None:
+
+def test_upcoming_ui_respects_visibility_filters_and_run_now(tmp_path: Path, monkeypatch) -> None:
     config = tmp_path / "piply.yaml"
     config.write_text(SCHEDULE_CONFIG, encoding="utf-8")
     monkeypatch.setenv("PIPLY_SCHEDULER_ENABLED", "false")
-    original = PipelineService.list_upcoming_pipelines
+    now = datetime(2026, 10, 2, 12, 0, tzinfo=timezone.utc)
+    orig_list = PipelineService.list_upcoming_pipelines
+    orig_launch = PipelineService.launch_upcoming_schedule
+
+    def _pinned_list(self, **kwargs):
+        kwargs.setdefault("now", now)
+        return orig_list(self, **kwargs)
+
+    def _pinned_launch(self, *args, **kwargs):
+        kwargs.setdefault("now", now)
+        return orig_launch(self, *args, **kwargs)
+
+    monkeypatch.setattr(PipelineService, "list_upcoming_pipelines", _pinned_list)
+    monkeypatch.setattr(PipelineService, "launch_upcoming_schedule", _pinned_launch)
     monkeypatch.setattr(
-        PipelineService,
-        "list_upcoming_pipelines",
-        lambda self, **kwargs: original(self, now=datetime(2026, 10, 2, 12, 0, tzinfo=timezone.utc), **kwargs),
+        TaskRunner,
+        "run",
+        lambda self, task: TaskExecutionResult(status="success", exit_code=0),
     )
+
+    with TestClient(create_app(str(config))) as client:
+        service = client.app.state.service
+        service.set_pipeline_paused("held", True)
+        service.create_user("root", "root-password", role="admin")
+        service.create_user("reader", "reader-password")
+        service.grant_permission("reader", "first_job", ["view"])
+        auth = ("reader", "reader-password")
+
+        page = client.get("/runs", auth=auth)
+        assert page.status_code == 200
+        assert "Next 5 upcoming pipelines" in page.text
+        assert 'href="/pipelines/first_job"' in page.text
+        assert 'href="/pipelines/held"' not in page.text
+        assert 'href="/pipelines/disabled"' not in page.text
+        assert 'href="/pipelines/second_job"' not in page.text
+        assert "No upcoming scheduled pipelines." in client.get("/runs?tag=missing", auth=auth).text
+        assert "No upcoming scheduled pipelines." in client.get("/runs?pipeline_id=held", auth=auth).text
+
+        next_slot = service.list_upcoming_pipelines(pipeline_ids={"first_job"})[0]["scheduled_for"]
+        denied = client.post(
+            "/runs/upcoming/run",
+            json={"pipeline_id": "first_job", "scheduled_for": next_slot.isoformat()},
+            auth=auth,
+        )
+        assert denied.status_code == 403
+
+        admin_page = client.get("/runs", auth=("root", "root-password"))
+        assert "Run now" in admin_page.text
+        assert 'href="/pipelines/held"' not in admin_page.text
+        assert 'href="/pipelines/sixth_job"' not in admin_page.text
+
+        launched = client.post(
+            "/runs/upcoming/run",
+            json={"pipeline_id": "first_job", "scheduled_for": next_slot.isoformat()},
+            auth=("root", "root-password"),
+        )
+        assert launched.status_code == 200, launched.text
+        body = launched.json()
+        assert body["trigger"] == "schedule"
+        assert datetime.fromisoformat(body["scheduled_for"]) == next_slot
+        assert body["actor"] == "root"
+
+        audit_events = service.store.list_audit_events(actor="root", action="run.create")
+        assert any(
+            item["detail"].get("early_launch") is True and item["detail"].get("scheduled_for") == next_slot.isoformat()
+            for item in audit_events
+        )
+
+
+def test_upcoming_launch_consumes_slot_and_prevents_scheduler_double_run(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "piply.yaml"
+    config.write_text(
+        """version: '1'
+workspace: .
+pipelines:
+  ticked:
+    schedule: {every: 15m}
+    tasks:
+      main: {type: cli, command: echo ok}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PIPLY_SCHEDULER_ENABLED", "false")
+    monkeypatch.setattr(
+        TaskRunner,
+        "run",
+        lambda self, task: TaskExecutionResult(status="success", exit_code=0),
+    )
+
+    with TestClient(create_app(str(config))) as client:
+        service = client.app.state.service
+        service.create_user("ops", "ops-password", role="admin")
+        now = datetime(2026, 10, 2, 12, 3, tzinfo=timezone.utc)
+        slot = service.list_upcoming_pipelines(now=now)[0]["scheduled_for"]
+        assert slot == datetime(2026, 10, 2, 12, 15, tzinfo=timezone.utc)
+
+        orig_list = PipelineService.list_upcoming_pipelines
+        orig_launch = PipelineService.launch_upcoming_schedule
+
+        def _pinned_list(s, **kw):
+            kw.setdefault("now", now)
+            return orig_list(s, **kw)
+
+        def _pinned_launch(s, *a, **kw):
+            kw.setdefault("now", now)
+            return orig_launch(s, *a, **kw)
+
+        monkeypatch.setattr(PipelineService, "list_upcoming_pipelines", _pinned_list)
+        monkeypatch.setattr(PipelineService, "launch_upcoming_schedule", _pinned_launch)
+
+        res = client.post(
+            "/runs/upcoming/run",
+            json={"pipeline_id": "ticked", "scheduled_for": slot.isoformat()},
+            auth=("ops", "ops-password"),
+        )
+        assert res.status_code == 200
+        run_id = res.json()["id"]
+        _wait_until(lambda: service.store.get_run(run_id).status == "success")
+
+        # When the original schedule wall-clock time arrives, the scheduler sees it already ran.
+        at_slot = slot + timedelta(seconds=1)
+        assert service.enqueue_due_schedules(now=at_slot) == 0
+        assert service.drain_trigger_queue(now=at_slot) == []
+        assert len(service.list_runs(pipeline_id="ticked", limit=10)) == 1
+
+
+def test_upcoming_launch_rejections_concurrency_and_race(tmp_path: Path, monkeypatch) -> None:
+    config = tmp_path / "piply.yaml"
+    config.write_text(SCHEDULE_CONFIG, encoding="utf-8")
+    monkeypatch.setenv("PIPLY_SCHEDULER_ENABLED", "false")
+    now = datetime(2026, 10, 2, 12, 0, tzinfo=timezone.utc)
+    orig_list = PipelineService.list_upcoming_pipelines
+    orig_launch = PipelineService.launch_upcoming_schedule
+
+    def _pinned_list(s, **kw):
+        kw.setdefault("now", now)
+        return orig_list(s, **kw)
+
+    def _pinned_launch(s, *a, **kw):
+        kw.setdefault("now", now)
+        return orig_launch(s, *a, **kw)
+
+    monkeypatch.setattr(PipelineService, "list_upcoming_pipelines", _pinned_list)
+    monkeypatch.setattr(PipelineService, "launch_upcoming_schedule", _pinned_launch)
+
     with TestClient(create_app(str(config))) as client:
         service = client.app.state.service
         service.create_user("root", "root-password", role="admin")
-        service.create_user("reader", "reader-password")
-        service.grant_permission("reader", "near", ["view"])
-        auth = ("reader", "reader-password")
-        page = client.get("/runs", auth=auth)
-        assert page.status_code == 200
-        assert "Scheduled in the next 15 minutes" in page.text
-        assert 'href="/pipelines/near"' in page.text
-        assert 'href="/pipelines/held"' not in page.text
-        assert "No scheduled pipelines" in client.get("/runs?tag=missing", auth=auth).text
-        assert "No scheduled pipelines" in client.get("/runs?pipeline_id=held", auth=auth).text
-        admin_page = client.get("/runs?pipeline_id=held", auth=("root", "root-password"))
-        assert "status-badge paused" not in admin_page.text
+        auth = ("root", "root-password")
         service.set_pipeline_paused("held", True)
-        assert "status-badge paused" in client.get("/runs?pipeline_id=held", auth=("root", "root-password")).text
+
+        # Out-of-top-5 pipeline rejected when unfiltered
+        sixth_slot = service.list_upcoming_pipelines(pipeline_ids={"sixth_job"})[0]["scheduled_for"]
+        out_of_preview = client.post(
+            "/runs/upcoming/run",
+            json={"pipeline_id": "sixth_job", "scheduled_for": sixth_slot.isoformat()},
+            auth=auth,
+        )
+        assert out_of_preview.status_code == 400
+
+        # Paused, disabled, manual, unknown, and tampered/stale slots are rejected
+        for pid, ts in (
+            ("held", datetime(2026, 10, 2, 12, 6, tzinfo=timezone.utc)),
+            ("disabled", datetime(2026, 10, 2, 12, 8, tzinfo=timezone.utc)),
+            ("manual", datetime(2026, 10, 2, 12, 10, tzinfo=timezone.utc)),
+            ("first_job", datetime(2026, 10, 2, 11, 55, tzinfo=timezone.utc)),
+            ("first_job", datetime(2026, 10, 2, 12, 7, tzinfo=timezone.utc)),
+        ):
+            response = client.post(
+                "/runs/upcoming/run",
+                json={"pipeline_id": pid, "scheduled_for": ts.isoformat()},
+                auth=auth,
+            )
+            assert response.status_code == 400, (pid, response.status_code, response.text)
+
+        # Active run blocks early launch cleanly with HTTP 409
+        blocker = service.store.create_run(service.get_pipeline("first_job"), trigger="manual")
+        first_slot = service.list_upcoming_pipelines(pipeline_ids={"first_job"})[0]["scheduled_for"]
+        conflict = client.post(
+            "/runs/upcoming/run",
+            json={"pipeline_id": "first_job", "scheduled_for": first_slot.isoformat()},
+            auth=auth,
+        )
+        assert conflict.status_code == 409
+        service.store.finish_run(blocker.run_id, status="success")
+
+        # Concurrent requests race to launch the same slot: strictly 1 succeeds, other gets 409
+        barrier = threading.Barrier(2)
+        results: list[int] = []
+        second_slot = service.list_upcoming_pipelines(pipeline_ids={"second_job"})[0]["scheduled_for"]
+        gate = threading.Event()
+        monkeypatch.setattr(
+            TaskRunner,
+            "run",
+            lambda self, task: (gate.wait(timeout=2), TaskExecutionResult(status="success", exit_code=0))[1],
+        )
+
+        def _worker() -> None:
+            barrier.wait(timeout=2)
+            res = client.post(
+                "/runs/upcoming/run",
+                json={"pipeline_id": "second_job", "scheduled_for": second_slot.isoformat()},
+                auth=auth,
+            )
+            results.append(res.status_code)
+
+        t1 = threading.Thread(target=_worker)
+        t2 = threading.Thread(target=_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        gate.set()
+        assert sorted(results) == [200, 409]
+        runs_for_slot = [
+            item for item in service.list_runs(pipeline_id="second_job") if item.scheduled_for == second_slot
+        ]
+        assert len(runs_for_slot) == 1
+
+        # Repeating scheduler tick across that consumed slot produces zero new runs
+        scheduler = PipelineScheduler(service)
+        assert scheduler.is_running is False
+        assert service.enqueue_due_schedules(now=second_slot + timedelta(seconds=1)) == 0
+        assert len(service.list_runs(pipeline_id="second_job")) == 1
+
+
+def test_postgres_unique_violation_helper_detects_23505() -> None:
+    from piply.core.dialects import PostgresDialect
+
+    class _FakePgError(Exception):
+        sqlstate = "23505"
+
+    assert PostgresDialect.__dict__["is_unique_violation"](object(), _FakePgError()) is True
+    assert RunConcurrencyLimitError("p", 1, 1).limit == 1
+    assert isinstance(ScheduledRunExistsError("dup"), ValueError)

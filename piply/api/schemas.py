@@ -43,6 +43,16 @@ class TriggerRunRequest(BaseModel):
     variables: dict[str, str] = Field(default_factory=dict)
 
 
+class UpcomingLaunchRequest(BaseModel):
+    """Scoped Runs-page launch request for one upcoming schedule slot."""
+
+    pipeline_id: str
+    scheduled_for: datetime
+    variables: dict[str, str] = Field(default_factory=dict)
+    filter_pipeline_id: str | None = None
+    filter_tag: str | None = None
+
+
 class PreviewRequest(BaseModel):
     """PreviewRequest carries the values a dry run should resolve against."""
 
@@ -302,6 +312,21 @@ class TaskOutputResponse(BaseModel):
             size_bytes=record.size_bytes,
             created_at=record.created_at,
         )
+
+
+class TaskSourceResponse(BaseModel):
+    """TaskSourceResponse exposes safe code/SQL/request inspection data for UI viewers."""
+
+    task_id: str
+    title: str
+    task_type: str
+    source_kind: str
+    label: str
+    language: str
+    source_path: str | None = None
+    code: str
+    truncated: bool = False
+    details: dict[str, object] = Field(default_factory=dict)
 
 
 class LogResponse(BaseModel):

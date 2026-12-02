@@ -24,8 +24,15 @@ def main() -> None:
     checkout = Path(__file__).resolve().parents[1]
     if installed.is_relative_to(checkout / "piply"):
         raise RuntimeError("The smoke test imported the checkout, not the installed wheel. Run with python -I.")
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # pragma: no cover - Python 3.10
+        import tomli as tomllib
+    expected_version = str(
+        tomllib.loads((checkout / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+    )
     version = importlib.metadata.version("mr-piply")
-    assert version == "0.3.4", version
+    assert version == expected_version, (version, expected_version)
     for name in ("UTC", "Asia/Kolkata", "America/New_York"):
         schedule = CronSchedule("0 * * * *", timezone_name=name)
         assert schedule.next_after(datetime(2026, 10, 6, tzinfo=timezone.utc)) is not None

@@ -347,8 +347,9 @@ connections:
   warehouse: ${secret:WAREHOUSE_DSN}
 ```
 
-Referenced from a `sql_sensor` as `connection: "@warehouse"` or
-`connection_ref: warehouse`.
+Referenced from a `sql_sensor`, pipeline default, or `type: sql` task as
+`connection: "@warehouse"` or `connection_ref: warehouse`. Connections resolve
+using task override → pipeline/deployment → template → `pipeline_defaults`.
 
 ### `entities`
 
@@ -640,6 +641,7 @@ pipelines:
     tags: [ingest, tier1]                # added to any `pipeline_defaults.tags`;
                                          # click one on the pipelines page to
                                          # filter, or use ?tag= on /runs
+    connection: "@warehouse"             # default DB connection inherited by SQL tasks
     timezone: UTC                        # overrides the project timezone
 
     schedule:                            # see section 5
@@ -740,7 +742,7 @@ Every pipeline needs a non-empty `tasks` mapping.
 ```yaml
 tasks:
   build_report:
-    type: python                 # python | cli | api | webhook | email | ssh
+    type: python                 # python | cli | sql | api | webhook | email | ssh
     title: Build Report
     description: Renders the daily report.
     enabled: true
@@ -879,6 +881,43 @@ validate:
 
 `path:` may be used instead of `command:`; `.bat`, `.cmd`, and `.ps1` files are
 launched with the correct interpreter automatically.
+
+### `type: sql`
+
+```yaml
+connections:
+  warehouse: ${secret:WAREHOUSE_DSN}
+  analytics: sqlite:///analytics.db
+
+pipelines:
+  warehouse_sync:
+    connection: "@warehouse"             # pipeline/template/deployment default
+    tasks:
+      stage_rows:
+        type: sql
+        query: |
+          CREATE TABLE IF NOT EXISTS stg_batch (batch_id TEXT);
+          INSERT INTO stg_batch (batch_id) VALUES ('{batch_id}');
+          SELECT COUNT(*) AS row_count FROM stg_batch;
+      rollup:
+        type: sql
+        sql_file: sql/rollup.sql         # workspace-relative, executed verbatim
+        connection: "@analytics"         # overrides pipeline connection
+        depends_on: [stage_rows]
+```
+
+Rules and guarantees:
+
+- Define **exactly one** of inline `query` or workspace-relative `sql_file`;
+  defining neither, both, or a missing `sql_file` fails validation before a run
+  starts.
+- Multi-statement SQL runs inside a single task transaction (commits only on full
+  success; rolls back on any statement failure, timeout, or cancellation).
+- Inline `query` renders `{var}` and `${env}` substitutions normally; `sql_file`
+  content executes verbatim so literal SQL braces remain untouched.
+- Read queries store a bounded summary (`statements_executed`, `row_count`,
+  `columns`, and up to 100 sample rows). Credentials are masked in previews,
+  logs, errors, and source inspections.
 
 ### `type: api` / `type: webhook`
 

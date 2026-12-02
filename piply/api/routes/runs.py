@@ -13,6 +13,7 @@ from piply.api.schemas import (
     TaskDetailResponse,
     TaskOutputResponse,
     TaskRunResponse,
+    TaskSourceResponse,
     UpcomingRunResponse,
 )
 from piply.core.store import RunConcurrencyLimitError
@@ -144,6 +145,18 @@ def get_task_output(request: Request, run_id: str, task_id: str) -> TaskOutputRe
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return TaskOutputResponse.from_record(output)
+
+
+@router.get("/{run_id}/tasks/{task_id}/source", response_model=TaskSourceResponse)
+def get_run_task_source(request: Request, run_id: str, task_id: str) -> TaskSourceResponse:
+    """Return safe SQL/script/request source inspection details for a task inside a run."""
+    _guard_run(request, run_id, "view")
+    service = get_service(request)
+    try:
+        payload = service.get_run_task_source(run_id, task_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return TaskSourceResponse(**payload)
 
 
 @router.post("/{run_id}/tasks/{task_id}/retry", response_model=RunResponse)

@@ -29,15 +29,16 @@ are now shipped; those are not repeated here unless there is still a gap.
 
 ## Implementation Status
 
-Updated 2026-10-06. This is a staged implementation queue; items remain pending
+Updated 2026-12-01. This is a staged implementation queue; items remain pending
 until their behavior and tests have been verified.
 
 | Item | Status | Evidence / remaining work |
 | --- | --- | --- |
 | Fresh-install blank pipelines/graphs | Complete | Explicit JavaScript/CSS content types; incorrect/missing host mappings, cache/HEAD and security checks; live list/graph verification with incorrect MIME mappings. |
 | P0.1 Run pause/resume | Complete | Persisted task-start gate; sequential/parallel execution; UI/API/CLI; cancellation, timeout, race and cross-process tests; live browser verification. |
-| P0.2 Next 15 minutes on Runs page | Complete | Schedule window, held/disabled labels, permission and filter tests, periodic refresh; desktop/mobile browser checks. |
+| P0.2 Next 15 minutes on Runs page | Complete (v0.3.5: Next 5 upcoming) | Replaced the 15-minute cutoff with the top 5 soonest un-materialized slots across active pipelines (paused/disabled excluded); filter, permission, and refresh tests. |
 | P0.3 Run-page clarity | Complete | Attention summary and retry action above graph; live completion controls; refresh recovery; mobile Runs overflow fixed. |
+| P0.4 Run an upcoming schedule now | Complete | Runs-page-only Run now action on listed next-5 upcoming slots; consumes exact `scheduled_for` slot with 409 concurrency/dedupe enforcement, audit events, and race tests. |
 | P1.1 Audit log | Complete | Persisted history; account/CLI/system actors; admin UI/API and local CLI; retention/migration; access, pagination and secret-handling regression tests. |
 | P1.2 Session/token management | Partially implemented | Password-bound cookies added; named account tokens and individual session controls pending. |
 | P1.3 Run concurrency enforcement | Implemented; validated | Atomic run/task reservation; shared manual/task/retry/queue capacity; 34 admission guards; four-path gate and 25 native PostgreSQL tests pass. Corrected Linux validation passed in run 670. |
@@ -45,6 +46,7 @@ until their behavior and tests have been verified.
 | P2.1 Task retry | Pending | Automatic retries inside a task slot. Existing run resume bug fixed for cancelled/timed-out tasks. |
 | P2.2 SLA warnings | Pending | Config, warnings, metrics, notifications. |
 | P2.3 dbt artifacts | Pending | Artifact parsing and task result display. |
+| P2.4 SQL task type | Complete | Transactional multi-statement inline `query` and verbatim `sql_file` execution, unified connection inheritance, redacted output/errors, and DAG double-click task code/SQL drawer. |
 | P3.1 External log files | Pending | Durable files, live tail, prune/export compatibility. |
 | P3.2 Resource pools | Pending | Shared limits across pipelines. |
 | P3.3 Worker processes | Pending | Atomic claiming, ownership, SQLite/PostgreSQL verification. |
@@ -255,6 +257,64 @@ from specific operator feedback.
 - Failed task and next action are visible in the first viewport.
 - Downstream status is visible and clickable.
 - No overlapping controls or clipped labels on mobile-width layouts.
+
+### P0.4 Run an upcoming scheduled pipeline now
+
+**Problem.** The Runs page now previews pipelines scheduled during the next 15
+minutes, but an operator who wants one of those runs immediately must leave the
+preview and trigger the pipeline separately. A separate manual trigger also
+leaves the original schedule slot eligible to run, which can execute the same
+pipeline twice.
+
+**Expected behavior.**
+
+> **v0.3.5 scope update:** Replaced the 15-minute preview window with the **Next 5 upcoming pipelines** (1 next un-materialized slot per active pipeline; paused and disabled pipelines are excluded). Existing `409 Conflict` admission behavior applies when `max_concurrent_runs` is reached.
+
+- Add a **Run now** action to eligible entries in the Runs page's **Next 5 upcoming pipelines** section (originally specified as next 15 minutes).
+- The action starts that specific scheduled slot immediately instead of waiting
+  for its displayed time.
+- Preserve the slot's `scheduled_for` value and schedule trigger identity so the
+  scheduler recognizes it as the same occurrence and does not launch it again
+  at the original time.
+- Restrict this action to schedule entries currently returned by the Runs-page
+  upcoming preview. Do not add it to pipeline detail pages, the general pipeline
+  list, past runs, or other schedule views.
+- Apply the same run permission, concurrency/admission, audit, and error handling
+  rules as other Runs-page launch actions.
+- Paused or disabled schedule entries remain visible and labeled, but cannot be
+  started through this action unless their existing state rules explicitly make
+  them eligible.
+- After a successful request, remove the slot from the upcoming preview and show
+  the created or queued run in the normal Runs-page list.
+
+**Likely touch points.**
+
+- `piply/core/service.py`: atomically claim/materialize one upcoming schedule
+  slot for immediate dispatch while retaining its scheduled identity.
+- `piply/core/store.py`: reuse scheduled-slot uniqueness and queue deduplication
+  so UI and scheduler races cannot create two runs.
+- `piply/api/routes/ui.py`: authorize and handle the scoped Runs-page action.
+- `piply/ui/templates/runs.html`: render the action only for eligible upcoming
+  entries and report success, admission rejection, or stale-slot errors.
+- `piply/core/audit.py`: record who started the upcoming slot early and its
+  original scheduled time.
+- `tests/test_run_controls.py`, `tests/test_ui.py`, and scheduler race tests.
+
+**Acceptance criteria.**
+
+- An eligible pipeline scheduled within the next 15 minutes can be started from
+  its upcoming entry on `/runs` and begins without waiting for the scheduled
+  time.
+- Starting it early consumes that exact schedule slot; the scheduler does not
+  create another run when the original time arrives.
+- Repeated clicks, concurrent requests, and a scheduler/UI race produce at most
+  one run for the slot and return a clear result to the operator.
+- Entries outside the current preview window, stale/tampered slot timestamps,
+  unauthorized users, and ineligible paused/disabled entries are rejected.
+- Normal per-pipeline concurrency limits still apply, including a clear response
+  when the slot must queue or cannot be admitted.
+- The action exists only in the Runs page's upcoming-schedule section and works
+  with its existing filters, refresh cycle, desktop layout, and mobile layout.
 
 ---
 
@@ -475,6 +535,83 @@ own artifacts after a task completes without adding a dbt dependency.
 - No `dbt-core` dependency.
 - Missing or malformed dbt artifacts never break an otherwise successful task.
 - Parsed model failures are visible without reading the full log.
+
+### P2.4 SQL task type
+
+**Problem.** SQL currently participates in sensor polling, but a pipeline cannot
+declare SQL itself as an executable task. Users must wrap even a simple query in
+a CLI or Python task, and database connection selection is not reusable across
+plain pipelines, templates, and deployments.
+
+**Expected behavior.**
+
+Add a new task type, `sql`, that accepts exactly one of an inline query or a SQL file path:
+
+```yaml
+connections:
+  warehouse: ${secret:WAREHOUSE_DSN}
+
+pipelines:
+  refresh_reporting:
+    connection: "@warehouse"          # pipeline-level default
+    tasks:
+      refresh:
+        type: sql
+        query: "REFRESH MATERIALIZED VIEW reporting.daily_sales"
+      reconcile:
+        type: sql
+        sql_file: sql/reconcile.sql
+        connection: "@reporting"      # task-level override
+        depends_on: [refresh]
+```
+
+- A SQL task may select its database at task level, or inherit it from its
+  effective pipeline definition.
+- Plain pipelines may define the connection directly. Pipeline templates may
+  define it for all deployments, and a deployment may override the inherited
+  template value using the existing mapping/scalar merge rules.
+- Connection precedence is: task override, then the fully merged deployment
+  value, then the template value it inherited. For a non-templated pipeline it
+  is simply task override, then pipeline value.
+- Connection values should support the existing named `@connection`, inline
+  DSN, environment, secret, and workspace-relative SQLite forms rather than
+  introducing a second connection system.
+- `sql_file` paths are resolved relative to the configuration workspace, like
+  other task file paths. Inline `query` content and file content use the same
+  execution path.
+- Query output, affected-row information, driver errors, cancellation, timeout,
+  and secret masking follow the normal task log/result lifecycle. SQL that
+  changes data is committed only on success and rolled back on failure.
+
+**Likely touch points.**
+
+- `piply/core/models.py`: represent SQL task fields and the effective connection.
+- `piply/core/loader.py`: validate `query` versus `sql_file`, resolve connection
+  inheritance/references, and normalize workspace-relative paths.
+- `piply/engine/task_runner.py`: execute SQL with the existing adapter layer and
+  return normal task results.
+- `piply/core/sql_adapters.py`: share connection handling with SQL sensors while
+  adding transaction/execution helpers appropriate for tasks.
+- `docs/TASKS.md`, `docs/YAML_SPECIFICATION.md`, `docs/EXAMPLES.md`, and
+  `docs/TEMPLATES_AND_DEPLOYMENTS.md`.
+- Loader, runner, SQLite, supported external-driver, template/deployment merge,
+  timeout, cancellation, rollback, and secret-redaction tests.
+
+**Acceptance criteria.**
+
+- `type: sql` executes either an inline query or a workspace-relative SQL file;
+  defining neither or both fails validation before a run starts.
+- The same task works with a task-level connection, a plain pipeline-level
+  connection, a template-level connection, and a deployment-level override.
+- Named connections and existing environment/secret resolution behave the same
+  way for SQL tasks and SQL sensors, without writing credentials to logs or
+  persisted task output.
+- Successful statements commit; any statement or driver failure rolls back the
+  task transaction and fails the task with an actionable, sanitized error.
+- Read queries expose a bounded, serializable result summary; large result sets
+  cannot exhaust memory or flood task logs.
+- Existing task types, SQL sensors, and configuration files remain backwards
+  compatible.
 
 ---
 

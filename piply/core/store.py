@@ -431,10 +431,21 @@ class RunStore:
 
             columns_sql = ", ".join(run_values.keys())
             placeholders_sql = ", ".join("?" for _ in run_values)
-            connection.execute(
-                f"INSERT INTO runs ({columns_sql}) VALUES ({placeholders_sql})",
-                tuple(run_values.values()),
-            )
+            try:
+                connection.execute(
+                    f"INSERT INTO runs ({columns_sql}) VALUES ({placeholders_sql})",
+                    tuple(run_values.values()),
+                )
+            except Exception as exc:
+                if scheduled_for is not None and self.dialect.is_unique_violation(exc):
+                    try:
+                        connection.rollback()
+                    except Exception:
+                        pass
+                    existing = self.get_run_for_slot(pipeline.pipeline_id, scheduled_for)
+                    if existing is not None:
+                        raise ScheduledRunExistsError("A run already exists for this scheduled slot.") from exc
+                raise
 
             for position, task in enumerate(pipeline.tasks.values()):
                 connection.execute(
@@ -2053,6 +2064,62 @@ class RunStore:
                 (pipeline_id, _to_iso(scheduled_for)),
             ).fetchone()
         return row is not None
+
+    def has_materialized_slot(self, pipeline_id: str, scheduled_for: datetime) -> bool:
+        """Return whether a scheduled slot already has a run or an active queue item."""
+        slot_iso = _to_iso(scheduled_for)
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM (
+                    SELECT 1 FROM runs
+                    WHERE pipeline_id = ? AND scheduled_for = ?
+                    UNION ALL
+                    SELECT 1 FROM trigger_queue
+                    WHERE pipeline_id = ? AND scheduled_for = ? AND status IN ('queued', 'dispatching')
+                ) AS slot_hits
+                LIMIT 1
+                """,
+                (pipeline_id, slot_iso, pipeline_id, slot_iso),
+            ).fetchone()
+        return row is not None
+
+    def list_upcoming_materialized_slots(
+        self,
+        *,
+        since: datetime,
+        pipeline_ids: set[str] | None = None,
+    ) -> dict[str, set[datetime]]:
+        """Return scheduled slots at or after ``since`` already present in runs or active queue."""
+        if pipeline_ids is not None and not pipeline_ids:
+            return {}
+        since_iso = _to_iso(since - timedelta(seconds=1))
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT pipeline_id, scheduled_for
+                FROM runs
+                WHERE scheduled_for IS NOT NULL AND scheduled_for >= ?
+                UNION ALL
+                SELECT pipeline_id, scheduled_for
+                FROM trigger_queue
+                WHERE scheduled_for IS NOT NULL
+                  AND scheduled_for >= ?
+                  AND status IN ('queued', 'dispatching')
+                """,
+                (since_iso, since_iso),
+            ).fetchall()
+        slots: dict[str, set[datetime]] = {}
+        for row in rows:
+            pid = str(row["pipeline_id"])
+            if pipeline_ids is not None and pid not in pipeline_ids:
+                continue
+            slot = _from_iso(row["scheduled_for"])
+            if slot is None:
+                continue
+            slot_utc = slot.replace(tzinfo=timezone.utc) if slot.tzinfo is None else slot.astimezone(timezone.utc)
+            slots.setdefault(pid, set()).add(slot_utc)
+        return slots
 
     def get_latest_materialized_slot(self, pipeline_id: str) -> datetime | None:
         """Return the newest scheduled slot present in either runs or the queue."""

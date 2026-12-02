@@ -184,7 +184,10 @@ for Python is the interpreter's own traceback.
 The graph uses the **full width** of the page. Clicking any task node opens the
 task panel beside it, showing the task id, type, status, duration, log count,
 dependencies, and the resolved command, plus actions — run just that task, copy
-the command, or filter the logs to it.
+the command, view full code, or filter the logs to it. Double-clicking any task
+node opens a source viewer drawer showing the task's SQL (`query` or `.sql`
+file), Python script or callable source, CLI script or command, or sanitized
+HTTP request (`method`, URL, masked headers, and body).
 
 Three ways to close it, whichever is nearest to hand:
 
@@ -233,11 +236,14 @@ same information in a terminal.
 
 ## Runs
 
-**Scheduled in the next 15 minutes** shows each pipeline's next schedule slot,
-ordered by time. Pipeline and tag filters apply to this preview. Paused and
-disabled schedules are labeled explicitly; these entries are planned slots,
-not actual run records. The preview refreshes with the run list every ten
-seconds. The scheduler indicator shows whether automatic dispatch is live.
+**Next 5 upcoming pipelines** shows up to five soonest un-materialized schedule
+slots across active scheduled pipelines (excluding paused and disabled pipelines),
+ordered by time. Pipeline and tag filters apply to this preview. Clicking
+**Run now** on a listed slot starts that exact scheduled occurrence immediately
+while consuming its `scheduled_for` slot so the scheduler does not run it again
+at the original time (and enforcing `max_concurrent_runs` with HTTP `409` if the
+pipeline is already at capacity). The preview refreshes with the run list every
+ten seconds. The scheduler indicator shows whether automatic dispatch is live.
 
 **Filters** across the top, all server-side so they work beyond the page limit
 and are shareable as a URL: pipeline, status (including a *Failure-like* preset

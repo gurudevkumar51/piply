@@ -1,0 +1,16 @@
+<div class="drawer-backdrop" id="task-source-backdrop" hidden onclick="closeTaskSourceDrawer()"></div>
+<aside class="side-drawer" id="task-source-drawer" aria-hidden="true" aria-labelledby="task-source-title">
+    <div class="drawer-header">
+        <div>
+            <div class="detail-label" id="task-source-label">Task source</div>
+            <h2 class="panel-title" id="task-source-title">Source viewer</h2>
+            <p class="panel-copy" id="task-source-meta"></p>
+        </div>
+        <div class="inline-actions">
+            <button class="button secondary tiny-button" type="button" onclick="copyTaskSourceCode()">Copy</button>
+            <button class="button ghost tiny-button" type="button" onclick="closeTaskSourceDrawer()">Close</button>
+        </div>
+    </div>
+    <div class="pipeline-row-tags" id="task-source-badges" style="margin-bottom:12px;"></div>
+    <pre class="code-block drawer-code" id="task-source-content">Loading&hellip;</pre>
+</aside>

@@ -18,10 +18,11 @@ from piply.api.auth import (
     visible_pipelines,
 )
 from piply.api.routes.setup import database_is_env_managed
-from piply.api.schemas import RunResponse
+from piply.api.schemas import RunResponse, UpcomingLaunchRequest
 from piply.core.audit import parse_audit_since
 from piply.core.dialects import is_postgres_dsn
 from piply.core.sql_adapters import mask_connection_secret
+from piply.core.store import RunConcurrencyLimitError, ScheduledRunExistsError
 
 router = APIRouter(tags=["ui"])
 
@@ -251,6 +252,22 @@ TRIGGER_TYPES = ("manual", "schedule", "pipeline", "sensor", "retry", "api", "ta
 RUN_STATUSES = ("queued", "running", "success", "failed", "timed_out", "cancelled", "interrupted")
 
 
+def _resolve_runs_selected_ids(
+    allowed_pipelines,
+    allowed_ids: set[str],
+    pipeline_id: str | None,
+    tag: str | None,
+) -> set[str]:
+    """Resolve Runs-page pipeline/tag filters within the caller's visible set."""
+    selected_ids: set[str] | None = None
+    if pipeline_id:
+        selected_ids = {pipeline_id}
+    if tag:
+        tagged = {item.pipeline_id for item in allowed_pipelines if tag in item.tags}
+        selected_ids = tagged if selected_ids is None else selected_ids & tagged
+    return allowed_ids if selected_ids is None else selected_ids & allowed_ids
+
+
 @router.get("/runs", response_class=HTMLResponse)
 def runs_page(
     request: Request,
@@ -288,20 +305,14 @@ def runs_page(
     # A tag names a set of pipelines, so it is resolved to ids and pushed into
     # the query. Filtering afterwards would make `limit` count runs that were
     # then thrown away, and a page of 100 could show three.
-    selected_ids: set[str] | None = None
-    if pipeline_id:
-        selected_ids = {pipeline_id}
-    if tag:
-        tagged = {item.pipeline_id for item in allowed_pipelines if tag in item.tags}
-        selected_ids = tagged if selected_ids is None else selected_ids & tagged
-    selected_ids = allowed_ids if selected_ids is None else selected_ids & allowed_ids
+    selected_ids = _resolve_runs_selected_ids(allowed_pipelines, allowed_ids, pipeline_id, tag)
 
-    if selected_ids is not None and not selected_ids:
+    if not selected_ids:
         # An empty set must mean "nothing matches", never "no filter".
         runs = []
     else:
         runs = service.list_runs(
-            pipeline_id=",".join(sorted(selected_ids)) if selected_ids else None,
+            pipeline_id=",".join(sorted(selected_ids)),
             status=status or None,
             trigger=trigger or None,
             created_after=_parse_moment(date_from, end_of_day=False),
@@ -319,9 +330,7 @@ def runs_page(
             "project": service.project,
             "runs": runs,
             "lineage": lineage,
-            "upcoming_pipelines": service.list_upcoming_pipelines(
-                pipeline_ids=allowed_ids if selected_ids is None else allowed_ids & selected_ids,
-            ),
+            "upcoming_pipelines": service.list_upcoming_pipelines(pipeline_ids=selected_ids),
             "pipelines": allowed_pipelines,
             "trigger_types": TRIGGER_TYPES,
             "run_statuses": RUN_STATUSES,
@@ -340,6 +349,49 @@ def runs_page(
             "page": "runs",
         },
     )
+
+
+@router.post("/runs/upcoming/run", response_model=RunResponse)
+def launch_upcoming_schedule(request: Request, payload: UpcomingLaunchRequest) -> RunResponse:
+    """Immediately start one upcoming scheduled slot shown on the Runs page."""
+    user = require_permission(request, "run", payload.pipeline_id)
+    service = get_service(request)
+    allowed_pipelines = visible_pipelines(request, service.list_pipelines())
+    allowed_ids = {item.pipeline_id for item in allowed_pipelines}
+    selected_ids = _resolve_runs_selected_ids(
+        allowed_pipelines,
+        allowed_ids,
+        payload.filter_pipeline_id or None,
+        payload.filter_tag or None,
+    )
+    if payload.pipeline_id not in selected_ids:
+        raise HTTPException(
+            status_code=400,
+            detail="This scheduled slot does not match the active Runs page filters.",
+        )
+
+    variables: dict[str, str] | None = None
+    if payload.variables:
+        try:
+            variables = service.validate_runtime_inputs(payload.variables)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        run = service.launch_upcoming_schedule(
+            payload.pipeline_id,
+            payload.scheduled_for,
+            variables=variables,
+            actor=None if user is None else user.username,
+            allowed_pipeline_ids=selected_ids,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (RunConcurrencyLimitError, ScheduledRunExistsError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return RunResponse.from_record(run)
 
 
 @router.get("/runs/{run_id}", response_class=HTMLResponse)

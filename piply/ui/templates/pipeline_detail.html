@@ -86,7 +86,7 @@
         <div class="panel-header">
             <div>
                 <h2 class="panel-title">Task graph</h2>
-                <p class="panel-copy">Select a node to inspect dependencies, see the latest status, and run just that task with its upstream prerequisites.</p>
+                <p class="panel-copy">Select a node to inspect dependencies, double-click a node to inspect its SQL/script code, or run just that task with its upstream prerequisites.</p>
             </div>
             <div class="legend-row">
                 <span class="status-badge success">success</span>
@@ -236,6 +236,7 @@
     </div>
     <div id="preview-body"><div class="empty-state">Loading preview...</div></div>
 </aside>
+{% include "_task_source_drawer.html" %}
 {% endblock %}
 
 {% block scripts %}
@@ -313,9 +314,19 @@ function renderPipelineInspector(taskId) {
         ${errorBlock}
         <div class="card-actions" style="margin-top:16px;">
             ${actionButton}
+            ${isTriggerNode ? "" : `<button class="button secondary" type="button" onclick="openPipelineTaskSource('${task.task_id}')">View code</button>`}
             <button class="button ghost" onclick="copySelectedPipelineTaskCommand()">Copy command</button>
         </div>
     `;
+}
+
+function openPipelineTaskSource(taskId) {
+    const task = pipelineDagTasks.find((item) => item.task_id === taskId);
+    if (!task || task.task_type === "pipeline") return;
+    openTaskSourceDrawer(
+        `/api/pipelines/${encodeURIComponent(pipelineId)}/tasks/${encodeURIComponent(taskId)}/source`,
+        task.title || taskId,
+    );
 }
 
 function renderPipelineDag() {
@@ -326,16 +337,23 @@ function renderPipelineDag() {
         {
             selectedNodeId: selectedPipelineTaskId,
             clickableStatuses: ["queued", "running", "success", "failed", "interrupted", "skipped", "cancelled"],
-            onNodeClick: (node) => {
+            onNodeClick: (node, meta) => {
                 // Clicking the node you are already inspecting closes the panel.
                 const grid = document.getElementById("pipeline-dag-grid");
                 const open = grid && !grid.classList.contains("inspector-collapsed");
-                if (open && selectedPipelineTaskId === node.task_id) {
+                if ((meta?.detail || 1) === 1 && open && selectedPipelineTaskId === node.task_id) {
                     closePipelineFocus();
                     return;
                 }
                 focusPipelineTask(node.task_id, false, false);
                 openPipelineFocusForNode();
+            },
+            onNodeDoubleClick: (node) => {
+                if (node.task_type === "pipeline") {
+                    return;
+                }
+                focusPipelineTask(node.task_id, false, false);
+                openPipelineTaskSource(node.task_id);
             },
             defaultLayout: "flow",
         },
@@ -573,7 +591,12 @@ document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") {
         return;
     }
-    // The preview drawer sits on top, so it wins the first Escape.
+    const sourceDrawer = document.getElementById("task-source-drawer");
+    if (sourceDrawer && sourceDrawer.classList.contains("open")) {
+        closeTaskSourceDrawer();
+        return;
+    }
+    // The preview drawer sits on top, so it wins the next Escape.
     const drawer = document.getElementById("preview-drawer");
     if (drawer && drawer.classList.contains("open")) {
         closePreview();

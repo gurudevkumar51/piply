@@ -215,6 +215,7 @@
     </div>
     <pre class="code-block drawer-code" id="output-preview-content"></pre>
 </aside>
+{% include "_task_source_drawer.html" %}
 {% endblock %}
 
 {% block scripts %}
@@ -388,11 +389,20 @@ function renderRunInspector(taskId) {
         ${errorBlock}
         <div class="card-actions" style="margin-top:16px;">
             <button class="button secondary" onclick="filterLogsToTask('${task.task_id}')">Filter logs</button>
+            <button class="button secondary" type="button" onclick="openRunTaskSource('${task.task_id}')">View code</button>
             <button class="button ghost" onclick="copySelectedTaskCommand()">Copy command</button>
             ${canRetryFromTask ? `<button class="button primary" onclick="retryRun(runId, 'resume', '${task.task_id}')">Resume from here</button>` : ""}
             ${canRerun ? `<button class="button ghost" onclick="retryRun(runId, 'startover')">Re-Run</button>` : ""}
         </div>
     `;
+}
+
+function openRunTaskSource(taskId) {
+    const task = currentTaskRuns.find((item) => item.task_id === taskId);
+    openTaskSourceDrawer(
+        `/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/source`,
+        task ? task.title || taskId : taskId,
+    );
 }
 
 function openOutputPreview(taskId) {
@@ -468,7 +478,7 @@ function renderRunGraph(taskRuns) {
         {
             selectedNodeId: selectedRunTaskId,
             clickableStatuses: ["queued", "running", "success", "failed", "timed_out", "interrupted", "skipped", "cancelled", "pending", "-"],
-            onNodeClick: (node) => {
+            onNodeClick: (node, meta) => {
                 if (node.task_type === "pipeline") {
                     openDownstream(node.task_id.replace("downstream::", ""));
                     return;
@@ -476,7 +486,7 @@ function renderRunGraph(taskRuns) {
                 // Clicking the node you are already inspecting closes the
                 // panel, so the graph goes back to full width without hunting
                 // for a button.
-                if (!taskFocusCollapsed && selectedRunTaskId === node.task_id) {
+                if ((meta?.detail || 1) === 1 && !taskFocusCollapsed && selectedRunTaskId === node.task_id) {
                     closeTaskFocus();
                     return;
                 }
@@ -485,6 +495,14 @@ function renderRunGraph(taskRuns) {
                     taskFocusCollapsed = false;
                     applyTaskFocusState();
                 }
+            },
+            onNodeDoubleClick: (node) => {
+                if (node.task_type === "pipeline") {
+                    openDownstream(node.task_id.replace("downstream::", ""));
+                    return;
+                }
+                focusRunTask(node.task_id, false, false);
+                openRunTaskSource(node.task_id);
             },
             defaultLayout: "flow",
         },
@@ -765,6 +783,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
 document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") {
+        return;
+    }
+    const sourceDrawer = document.getElementById("task-source-drawer");
+    if (sourceDrawer && sourceDrawer.classList.contains("open")) {
+        closeTaskSourceDrawer();
         return;
     }
     // The drawer sits on top, so it wins the first Escape; a second one closes
