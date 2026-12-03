@@ -58,6 +58,7 @@ def get_runtime_inputs(
     request: Request,
     pipeline_id: str,
     task_id: str | None = None,
+    scope: str = "upstream",
     source_run_id: str | None = None,
 ) -> dict[str, object]:
     """Report the values a manual run of this pipeline still needs.
@@ -70,10 +71,13 @@ def get_runtime_inputs(
         return get_service(request).runtime_inputs(
             pipeline_id,
             task_id=task_id,
+            scope=scope,
             source_run_id=source_run_id,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/{pipeline_id}", response_model=PipelineDetailResponse)
@@ -154,10 +158,21 @@ def trigger_pipeline_task(
     task_id: str,
     payload: TriggerRunRequest | None = None,
 ) -> RunResponse:
-    """Trigger one task and its upstream dependencies as a focused manual run."""
+    """Trigger one task run scoped upstream, single-task, or with downstream tasks."""
     user = require_permission(request, "run", pipeline_id)
     _guard_command_overrides(request, payload)
     service = get_service(request)
+    scope = payload.scope if payload is not None else "upstream"
+    source_run_id = payload.source_run_id if payload is not None else None
+    if source_run_id is not None:
+        source_run = service.store.get_run(source_run_id)
+        if source_run is None:
+            raise HTTPException(status_code=404, detail=f"Unknown run '{source_run_id}'")
+        if source_run.pipeline_id != pipeline_id:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Source run '{source_run_id}' does not belong to pipeline '{pipeline_id}'.",
+            )
     runtime_variables = _runtime_variables(request, payload)
     try:
         initial_context = {}
@@ -167,10 +182,12 @@ def trigger_pipeline_task(
             pipeline_id,
             task_id,
             trigger="task",
+            scope=scope,
             wait=False,
             command_overrides=(payload.command_overrides if payload is not None else None),
             tenant_id=(payload.tenant_id if payload is not None else None),
             initial_context=initial_context,
+            source_run_id=source_run_id,
             inherited_variables=runtime_variables,
             actor=_actor(user),
         )

@@ -1019,26 +1019,49 @@ def test_cancelling_stops_a_cli_task_and_everything_it_started(tmp_path: Path) -
     assert [item.status for item in task_runs] == ["cancelled"]
 
 
-def test_cancelling_says_why_a_python_callable_cannot_be_stopped(tmp_path: Path) -> None:
-    """Python cannot interrupt a thread, so say so rather than look broken."""
+def test_cancelling_stops_a_python_callable_task_immediately(tmp_path: Path) -> None:
+    """Cancelling kills active Python callable subprocesses immediately instead of waiting."""
     import threading
     import time as time_module
 
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    (workspace / "jobs.py").write_text("import time\n\n\ndef slow():\n    time.sleep(8)\n", encoding="utf-8")
+    progress = tmp_path / "callable_progress.txt"
+    (workspace / "jobs.py").write_text(
+        "\n".join(
+            [
+                "import pathlib, time",
+                "",
+                "",
+                "def slow(path):",
+                "    for index in range(60):",
+                "        pathlib.Path(path).write_text(str(index))",
+                "        time.sleep(0.2)",
+            ]
+        ),
+        encoding="utf-8",
+    )
 
     config_path = tmp_path / "piply.yaml"
     config_path.write_text(
         "\n".join(
             [
                 'version: "1"',
-                "title: Uninterruptible",
+                "title: Killable Callable",
                 "workspace: workspace",
                 "pipelines:",
                 "  slow:",
                 "    tasks:",
-                "      t: {type: python, path: jobs.py, function: slow}",
+                "      t:",
+                "        type: python",
+                "        path: jobs.py",
+                "        function: slow",
+                "        args:",
+                f'          - "{progress.as_posix()}"',
+                "      after:",
+                "        type: cli",
+                "        command: echo should-not-run",
+                "        depends_on: [t]",
             ]
         ),
         encoding="utf-8",
@@ -1047,25 +1070,83 @@ def test_cancelling_says_why_a_python_callable_cannot_be_stopped(tmp_path: Path)
     service = PipelineService(config_path=config_path, database_path=tmp_path / "runs.db")
     threading.Thread(target=lambda: service.trigger_pipeline("slow", wait=True), daemon=True).start()
 
-    # Wait for the *task* to be running, not just the run. A queued task has
-    # not started, so cancelling it works cleanly and no warning is due — the
-    # warning is only about a callable already executing.
-    deadline = time_module.monotonic() + 45
-    run = None
-    while time_module.monotonic() < deadline:
-        runs = service.list_runs(pipeline_id="slow", limit=1)
-        if runs:
-            _, task_runs, _ = service.get_run(runs[0].run_id)
-            if any(item.status == "running" for item in task_runs):
-                run = runs[0]
-                break
+    deadline = time_module.monotonic() + 20
+    while time_module.monotonic() < deadline and not progress.exists():
         time_module.sleep(0.1)
-    assert run is not None, "the task never reached 'running'"
+    assert progress.exists(), "the Python callable task never started"
 
-    service.cancel_run(run.run_id)
-    _, _, logs = service.get_run(run.run_id)
+    run = service.list_runs(pipeline_id="slow", limit=1)[0]
+    started_cancel = time_module.monotonic()
+    cancelled = service.cancel_run(run.run_id)
+    assert cancelled.status == "cancelled"
+    assert time_module.monotonic() - started_cancel < 2.0
 
-    assert any("cannot be interrupted" in line.message for line in logs)
+    at_cancel = progress.read_text()
+    time_module.sleep(1.5)
+    assert progress.read_text() == at_cancel, "the Python callable process kept running after cancel"
+
+    stored, task_runs, _ = service.get_run(run.run_id)
+    assert stored.status == "cancelled"
+    assert [item.status for item in task_runs] == ["cancelled", "cancelled"]
+
+
+def test_cancelling_parallel_blocked_api_task_returns_immediately(tmp_path: Path, monkeypatch) -> None:
+    """Blocked in-process API I/O does not block Cancel Run in parallel mode."""
+    import threading
+    import time as time_module
+    import urllib.request
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocked_urlopen(*args, **kwargs):
+        started.set()
+        release.wait(timeout=15)
+        raise urllib.request.URLError("released")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _blocked_urlopen)
+
+    (tmp_path / "workspace").mkdir()
+    config_path = tmp_path / "piply.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                'version: "1"',
+                "title: Parallel Cancel",
+                "workspace: workspace",
+                "pipelines:",
+                "  par:",
+                "    execution_mode: parallel",
+                "    max_parallel_tasks: 2",
+                "    tasks:",
+                "      api_wait:",
+                "        type: api",
+                "        url: http://127.0.0.1:9/slow",
+                "      downstream:",
+                "        type: cli",
+                "        command: echo never",
+                "        depends_on: [api_wait]",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    service = PipelineService(config_path=config_path, database_path=tmp_path / "runs.db")
+    run_thread = threading.Thread(target=lambda: service.trigger_pipeline("par", wait=True), daemon=True)
+    run_thread.start()
+    assert started.wait(timeout=10), "API task never reached urlopen"
+
+    run = service.list_runs(pipeline_id="par", limit=1)[0]
+    t0 = time_module.monotonic()
+    cancelled = service.cancel_run(run.run_id)
+    run_thread.join(timeout=3)
+    elapsed = time_module.monotonic() - t0
+    release.set()
+
+    assert cancelled.status == "cancelled"
+    assert elapsed < 3.0, f"cancel waited for blocked worker ({elapsed:.2f}s)"
+    _, task_runs, _ = service.get_run(run.run_id)
+    assert [item.status for item in task_runs] == ["cancelled", "cancelled"]
 
 
 def _allow_failure_project(tmp_path: Path, *, allow: bool) -> Path:

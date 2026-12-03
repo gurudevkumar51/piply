@@ -210,10 +210,13 @@ function promptForRuntimeInputs(details) {
  * failure to check is not fatal: the run proceeds as it did before this
  * existed, so a problem here never blocks starting a pipeline.
  */
-async function collectRuntimeInputs(pipelineId, taskId = null) {
+async function collectRuntimeInputs(pipelineId, taskId = null, scope = "upstream") {
   let details;
   try {
-    const query = taskId ? `?task_id=${encodeURIComponent(taskId)}` : "";
+    const params = new URLSearchParams();
+    if (taskId) params.set("task_id", taskId);
+    if (scope && scope !== "upstream") params.set("scope", scope);
+    const query = params.toString() ? `?${params.toString()}` : "";
     details = await piplyRequest(`/api/pipelines/${pipelineId}/runtime-inputs${query}`);
   } catch (error) {
     return {};
@@ -433,3 +436,229 @@ function copyTaskSourceCode() {
     copyText(activeTaskSourceCode);
   }
 }
+
+async function runScopedTask(pipelineId, taskId, options = {}) {
+  const scope = options.scope || "single";
+  const sourceRunId = options.sourceRunId || null;
+  const commandOverrides = options.commandOverrides || collectCommandOverrides(options.scopeEl || document);
+  try {
+    if (sourceRunId && options.useRunEndpoint) {
+      const run = await piplyRequest(
+        `/api/runs/${encodeURIComponent(sourceRunId)}/tasks/${encodeURIComponent(taskId)}/run`,
+        {
+          method: "POST",
+          body: JSON.stringify({ scope, command_overrides: commandOverrides, variables: options.variables || {} }),
+        },
+      );
+      window.location.href = `/runs/${run.id}`;
+      return;
+    }
+
+    const variables = sourceRunId
+      ? (options.variables || {})
+      : (options.variables || (await collectRuntimeInputs(pipelineId, taskId, scope)));
+    if (variables === null) {
+      return;
+    }
+    const payload = {
+      scope,
+      command_overrides: commandOverrides,
+      variables,
+    };
+    if (sourceRunId) {
+      payload.source_run_id = sourceRunId;
+    }
+    const run = await piplyRequest(`/api/pipelines/${encodeURIComponent(pipelineId)}/tasks/${encodeURIComponent(taskId)}/run`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    window.location.href = `/runs/${run.id}`;
+  } catch (error) {
+    alert(error.message);
+  }
+}
+
+async function markTaskStatus(runId, taskId, status, reason = null) {
+  return piplyRequest(`/api/runs/${encodeURIComponent(runId)}/tasks/${encodeURIComponent(taskId)}/status`, {
+    method: "POST",
+    body: JSON.stringify({ status, reason }),
+  });
+}
+
+let dagContextMenuGlobalsBound = false;
+
+function ensureDagContextMenuGlobals() {
+  if (dagContextMenuGlobalsBound || typeof document === "undefined") {
+    return;
+  }
+  dagContextMenuGlobalsBound = true;
+  document.addEventListener("mousedown", (event) => {
+    const menu = document.getElementById("dag-context-menu");
+    if (menu && !menu.hidden && !event.target.closest("#dag-context-menu")) {
+      closeDagContextMenu();
+    }
+  });
+  window.addEventListener("resize", () => closeDagContextMenu());
+  window.addEventListener("scroll", () => closeDagContextMenu(), true);
+}
+
+function closeDagContextMenu() {
+  const menu = document.getElementById("dag-context-menu");
+  if (!menu) return false;
+  const wasOpen = !menu.hidden;
+  menu.hidden = true;
+  menu.innerHTML = "";
+  return wasOpen;
+}
+
+function openDagContextMenu(meta, title, subtitle, items) {
+  if (typeof document === "undefined") return;
+  ensureDagContextMenuGlobals();
+  let menu = document.getElementById("dag-context-menu");
+  if (!menu) {
+    menu = document.createElement("div");
+    menu.id = "dag-context-menu";
+    menu.className = "dag-context-menu";
+    menu.setAttribute("role", "menu");
+    menu.hidden = true;
+    document.body.appendChild(menu);
+  }
+
+  menu.innerHTML = "";
+  const header = document.createElement("div");
+  header.className = "dag-context-menu-head";
+  header.innerHTML = `
+    <div class="dag-context-menu-title">${escapeHtml(title || "")}</div>
+    ${subtitle ? `<div class="dag-context-menu-sub mono">${escapeHtml(subtitle)}</div>` : ""}
+  `;
+  menu.appendChild(header);
+
+  items.forEach((item) => {
+    if (item.divider) {
+      const hr = document.createElement("div");
+      hr.className = "dag-context-divider";
+      hr.setAttribute("role", "separator");
+      menu.appendChild(hr);
+      return;
+    }
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = `dag-context-item${item.variant ? ` ${item.variant}` : ""}`;
+    button.setAttribute("role", "menuitem");
+    button.textContent = item.label;
+    if (item.title) button.title = item.title;
+    if (item.disabled) {
+      button.disabled = true;
+    } else if (typeof item.onSelect === "function") {
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        closeDagContextMenu();
+        item.onSelect();
+      });
+    }
+    menu.appendChild(button);
+  });
+
+  menu.hidden = false;
+  menu.style.left = "0px";
+  menu.style.top = "0px";
+  const rect = menu.getBoundingClientRect();
+  const maxX = Math.max(8, (window.innerWidth || 1280) - rect.width - 8);
+  const maxY = Math.max(8, (window.innerHeight || 800) - rect.height - 8);
+  const x = Math.min(Math.max(8, Number(meta?.clientX || 0)), maxX);
+  const y = Math.min(Math.max(8, Number(meta?.clientY || 0)), maxY);
+  menu.style.left = `${x}px`;
+  menu.style.top = `${y}px`;
+}
+
+function buildTaskContextMenuItems({
+  pipelineId,
+  taskId,
+  status,
+  runId = null,
+  runStatus = null,
+  allowMarkStatus = false,
+  useRunEndpoint = false,
+  scopeEl = null,
+  onShowSource = null,
+  onAfterMark = null,
+}) {
+  const isTerminal = ["success", "failed", "timed_out", "interrupted", "cancelled", "skipped"].includes(status);
+  const isRunningTask = status === "running";
+  const runActiveUnpaused = ["queued", "running"].includes(runStatus || "");
+  const runLabel = isTerminal ? "Re-Run" : "Run";
+  const downstreamLabel = isTerminal ? "Re-Run With Downstream" : "Run With Downstream";
+  const markBlockedReason = !runId
+    ? "Run this pipeline first before marking task state."
+    : (isRunningTask || runActiveUnpaused)
+      ? "Cannot mark task status while running."
+      : "";
+
+  return [
+    {
+      label: "Show task source",
+      disabled: typeof onShowSource !== "function",
+      onSelect: onShowSource,
+    },
+    { divider: true },
+    {
+      label: runLabel,
+      disabled: isRunningTask,
+      title: isRunningTask ? "Task is currently running." : "Execute only this task.",
+      onSelect: () =>
+        runScopedTask(pipelineId, taskId, {
+          scope: "single",
+          sourceRunId: isTerminal ? runId : null,
+          useRunEndpoint: Boolean(useRunEndpoint && runId),
+          scopeEl,
+        }),
+    },
+    {
+      label: downstreamLabel,
+      disabled: isRunningTask,
+      title: isRunningTask ? "Task is currently running." : "Execute this task and its downstream tasks.",
+      onSelect: () =>
+        runScopedTask(pipelineId, taskId, {
+          scope: "downstream",
+          sourceRunId: isTerminal ? runId : null,
+          useRunEndpoint: Boolean(useRunEndpoint && runId),
+          scopeEl,
+        }),
+    },
+    { divider: true },
+    {
+      label: "Mark success",
+      variant: "success",
+      disabled: !allowMarkStatus || isRunningTask || status === "success",
+      title: status === "success" ? "Task is already marked success." : markBlockedReason,
+      onSelect: async () => {
+        try {
+          const updated = await markTaskStatus(runId, taskId, "success");
+          if (typeof onAfterMark === "function") await onAfterMark(updated);
+        } catch (error) {
+          alert(error.message);
+        }
+      },
+    },
+    {
+      label: "Mark failed",
+      variant: "danger",
+      disabled: !allowMarkStatus || isRunningTask || status === "failed",
+      title: status === "failed" ? "Task is already marked failed." : markBlockedReason,
+      onSelect: async () => {
+        try {
+          const updated = await markTaskStatus(runId, taskId, "failed");
+          if (typeof onAfterMark === "function") await onAfterMark(updated);
+        } catch (error) {
+          alert(error.message);
+        }
+      },
+    },
+  ];
+}
+
+window.openDagContextMenu = openDagContextMenu;
+window.closeDagContextMenu = closeDagContextMenu;
+window.buildTaskContextMenuItems = buildTaskContextMenuItems;
+window.runScopedTask = runScopedTask;
+window.markTaskStatus = markTaskStatus;

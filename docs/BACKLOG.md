@@ -56,12 +56,15 @@ until their behavior and tests have been verified.
 | P4.4 Timeline | Pending | Task timing and critical path. |
 | P4.5 Theme/navigation | Pending | Dark mode and keyboard controls. |
 | P4.6 Plugin hooks | Pending | Inspect current plugin registry before extending public entry points. |
+| P4.7 Compact DAG viewport layout | Pending | Reduce **Task focus** side-panel width and top page header / metadata vertical height so pipeline and run DAG graphs have more visible space above the fold. |
+| P4.8 Page navigation performance | Pending | Investigate and reduce page-to-page navigation and redirect latency across UI routes (queries, reconciliation overhead, static/asset caching). |
 
 Additional confirmed fixes: run resume now includes `timed_out` and `cancelled`
-tasks. Malformed non-ASCII session signatures are rejected cleanly. Existing Python-callable cancellation limits remain documented; running
-callables safely in separate processes would require a separate compatibility
-design. Downstream inheritance, Windows execution, async tests, and documentation
-drift remain regression concerns to check with each relevant change.
+tasks. Malformed non-ASCII session signatures are rejected cleanly. `type: python`
+callables (`function:`) execute in isolated subprocesses so `Cancel Run` stops
+running tasks and terminates process trees immediately. Downstream inheritance,
+Windows execution, async tests, and documentation drift remain regression
+concerns to check with each relevant change.
 
 ### Release Review
 
@@ -706,6 +709,32 @@ HTML and CSS variable approach.
 
 Entry points for third-party operators and sensors. Useful once the internal
 operator surface is stable enough to publish.
+
+### P4.7 Compact DAG viewport layout (Task focus width & top header height)
+
+**Problem.** On pipeline detail and run detail pages, the **Task focus** side
+panel takes substantial horizontal width and the stacked top navbar, compact
+page header, and metadata card consume considerable vertical height, leaving
+limited viewport space for large DAG graphs.
+
+**Expected behavior.**
+
+- Narrow the **Task focus** inspector panel width (and/or make it resizable) so
+  the DAG canvas gets more horizontal room when open.
+- Tighten top page header, navigation bar spacing, and collapsed metadata strip
+  vertical padding/height so the DAG graph stays front-and-center above the fold.
+
+### P4.8 Page navigation & redirect performance
+
+**Problem.** Navigating or redirecting between Piply UI pages feels slow in
+real deployments.
+
+**Expected behavior.**
+
+- Profile full-page GET handlers, action redirects (`Run now`, retry, pause),
+  repeated `reconcile_runtime_health` / summary queries, and asset delivery.
+- Add cache headers for `/static/` assets (including vendored graph JS/CSS) and
+  trim redundant synchronous work on UI route transitions.
 
 ---
 

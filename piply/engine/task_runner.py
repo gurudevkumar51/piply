@@ -13,12 +13,14 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +28,8 @@ from piply.core.context import RuntimeTaskContext
 from piply.core.models import TaskDefinition
 from piply.core.sql_adapters import execute_sql_script, mask_connection_secret, redact_connection_text
 from piply.core.store import RunStore
+
+_PYTHON_WORKER_PATH = Path(__file__).resolve().with_name("_python_worker.py")
 
 #: Per-thread capture buffers, consulted by the proxy installed on `sys.stdout`
 #: and `sys.stderr` while any Python task is running.
@@ -330,6 +334,8 @@ class TaskRunner:
         is_cancelled: Callable[[], bool] | None = None,
         register_process: Callable[[subprocess.Popen], None] | None = None,
         unregister_process: Callable[[subprocess.Popen], None] | None = None,
+        register_abort: Callable[[Callable[[], None]], None] | None = None,
+        unregister_abort: Callable[[Callable[[], None]], None] | None = None,
         context: RuntimeTaskContext | None = None,
     ) -> None:
         self.store = store
@@ -338,6 +344,8 @@ class TaskRunner:
         self.is_cancelled = is_cancelled
         self.register_process = register_process
         self.unregister_process = unregister_process
+        self.register_abort = register_abort
+        self.unregister_abort = unregister_abort
         self.context = context if context is not None else RuntimeTaskContext()
 
     def run(self, task: TaskDefinition) -> TaskExecutionResult:
@@ -416,6 +424,8 @@ class TaskRunner:
             is_cancelled=self.is_cancelled,
             register_process=self.register_process,
             unregister_process=self.unregister_process,
+            register_abort=self.register_abort,
+            unregister_abort=self.unregister_abort,
             context=context,
         )
 
@@ -429,6 +439,7 @@ class TaskRunner:
         shell: bool = False,
         timeout_seconds: int | None = None,
         kill_grace_period_seconds: int = 5,
+        emit_result_summary: bool = True,
     ) -> TaskExecutionResult:
         """Run a local process and stream its merged stdout/stderr."""
         environment = os.environ.copy()
@@ -491,13 +502,21 @@ class TaskRunner:
                     self.emit(stripped_line, task_id=task_id)
 
             cancelling = False
+            cancel_deadline: float | None = None
             while True:
                 _drain_queue()
 
                 if self.is_cancelled and self.is_cancelled() and process.poll() is None:
-                    self.emit("Cancelling: stopping the task process tree.", task_id=task_id)
-                    terminate_process_tree(process)
-                    cancelling = True
+                    if not cancelling:
+                        self.emit("Cancelling: stopping the task process tree.", task_id=task_id)
+                        terminate_process_tree(process)
+                        cancelling = True
+                        cancel_deadline = time.monotonic() + min(1.5, max(0.2, float(kill_grace_period_seconds)))
+                    elif cancel_deadline is not None and time.monotonic() >= cancel_deadline:
+                        self.emit("Task did not exit after cancel signal; killing process tree.", task_id=task_id)
+                        terminate_process_tree(process, force=True)
+                        cancel_deadline = None
+                        break
                 if deadline is not None and time.monotonic() >= deadline and process.poll() is None:
                     timed_out = True
                     self.emit(
@@ -518,10 +537,19 @@ class TaskRunner:
                     break
                 time.sleep(0.02)
 
-            reader.join(timeout=1)
+            if cancelling and process.poll() is None:
+                with suppress(OSError):
+                    process.stdout.close()
+                with suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=1.0)
+                reader.join(timeout=0.5)
+            else:
+                reader.join(timeout=1)
             _drain_queue()
 
-            exit_code = process.wait()
+            exit_code = process.poll()
+            if exit_code is None and not cancelling:
+                exit_code = process.wait()
             if timed_out:
                 message = f"Task timed out after {timeout_seconds} seconds."
                 return TaskExecutionResult(status="timed_out", exit_code=exit_code, error=message)
@@ -529,7 +557,8 @@ class TaskRunner:
                 self.emit("Task cancelled.", task_id=task_id)
                 return TaskExecutionResult(status="cancelled")
             if exit_code == 0:
-                self.emit("Task completed successfully.", task_id=task_id)
+                if emit_result_summary:
+                    self.emit("Task completed successfully.", task_id=task_id)
                 return TaskExecutionResult(
                     status="success",
                     exit_code=exit_code,
@@ -537,7 +566,8 @@ class TaskRunner:
                 )
 
             message = f"Process exited with code {exit_code}."
-            self.emit(message, task_id=task_id)
+            if emit_result_summary:
+                self.emit(message, task_id=task_id)
             return TaskExecutionResult(status="failed", exit_code=exit_code, error=message)
         except FileNotFoundError as exc:
             message = str(exc)
@@ -664,55 +694,71 @@ class TaskRunner:
         return box.get("value")
 
     def _run_python_call_task(self, task: TaskDefinition) -> TaskExecutionResult:
-        """Run one imported Python callable, streaming its printed output."""
-
-        def _emit(line: str) -> None:
-            self.emit(line, task_id=task.task_id)
-
-        # Both streams emit through the same sink, so stdout and stderr appear
-        # interleaved in the order the task actually produced them.
-        stdout_sink = _StreamingLogSink(_emit)
-        stderr_sink = _StreamingLogSink(_emit)
-
-        try:
-            callable_object = self._load_callable(task)
-            result = self._call_with_timeout(callable_object, task, stdout_sink, stderr_sink)
-        except TimeoutError as exc:
-            stdout_sink.close()
-            stderr_sink.close()
-            message = str(exc)
+        """Run one Python callable in an isolated, killable worker subprocess."""
+        if task.call is None:
+            message = "Missing callable reference."
             self.emit(message, task_id=task.task_id)
-            return TaskExecutionResult(status="timed_out", exit_code=None, error=message)
-        except Exception as exc:
-            stdout_sink.close()
-            stderr_sink.close()
-            # `str(KeyError("pre-flight"))` is just "'pre-flight'" — no type, no
-            # file, no line. On its own that tells you nothing about what broke.
-            #
-            # The traceback is emitted as a *single* entry rather than one line
-            # each: the log is displayed newest-first, so separate lines would
-            # render the traceback upside down.
-            message = _describe_exception(exc)
-            self.emit(_task_traceback(exc), task_id=task.task_id)
             return TaskExecutionResult(status="failed", error=message)
 
-        stdout_sink.close()
-        stderr_sink.close()
+        with tempfile.TemporaryDirectory(prefix="piply_pycall_") as temp_dir:
+            temp_root = Path(temp_dir)
+            spec_path = temp_root / "spec.json"
+            result_path = temp_root / "result.json"
+            spec = {
+                "call": task.call,
+                "task_id": task.task_id,
+                "working_directory": None if task.working_directory is None else str(task.working_directory),
+                "args": [item for item in task.args],
+                "kwargs": dict(task.kwargs),
+                "context": self.context.json_safe_snapshot(),
+                "package_root": _PACKAGE_ROOT,
+            }
+            spec_path.write_text(json.dumps(spec, ensure_ascii=False, default=str), encoding="utf-8")
 
-        if self.is_cancelled and self.is_cancelled():
-            self.emit("Task cancelled.", task_id=task.task_id)
-            return TaskExecutionResult(status="cancelled")
+            command = [
+                task.python or sys.executable,
+                "-u",
+                str(_PYTHON_WORKER_PATH),
+                str(spec_path),
+                str(result_path),
+            ]
+            sub_result = self._run_subprocess(
+                command=command,
+                cwd=task.working_directory,
+                env=task.env,
+                task_id=task.task_id,
+                timeout_seconds=task.timeout_seconds,
+                kill_grace_period_seconds=task.kill_grace_period_seconds,
+                emit_result_summary=False,
+            )
+            if sub_result.status in {"cancelled", "timed_out"}:
+                return sub_result
 
-        if result is not None:
-            # if isinstance(result, (dict, list, tuple, int, float, bool)):
-            if isinstance(result, dict | list | tuple | int | float | bool):
-                rendered = json.dumps(result, default=str)
-            else:
-                rendered = str(result)
-            self.emit(f"Return value: {rendered}", task_id=task.task_id)
+            if not result_path.exists():
+                message = sub_result.error or "Python callable exited without returning a result."
+                self.emit(message, task_id=task.task_id)
+                return TaskExecutionResult(status="failed", exit_code=sub_result.exit_code, error=message)
 
-        self.emit("Task completed successfully.", task_id=task.task_id)
-        return TaskExecutionResult(status="success", exit_code=0, output=result)
+            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            if not payload.get("ok"):
+                trace = str(payload.get("traceback") or "").strip()
+                message = str(payload.get("error") or "Python callable failed.")
+                if trace:
+                    self.emit(trace, task_id=task.task_id)
+                else:
+                    self.emit(message, task_id=task.task_id)
+                return TaskExecutionResult(status="failed", error=message)
+
+            result = payload.get("output") if payload.get("has_output") else None
+            if payload.get("has_output"):
+                if isinstance(result, dict | list | tuple | int | float | bool):
+                    rendered = json.dumps(result, default=str)
+                else:
+                    rendered = str(result)
+                self.emit(f"Return value: {rendered}", task_id=task.task_id)
+
+            self.emit("Task completed successfully.", task_id=task.task_id)
+            return TaskExecutionResult(status="success", exit_code=0, output=result)
 
     def _invoke_callable(self, callable_object, task: TaskDefinition):
         """Invoke a Python callable, injecting context only when it explicitly asks."""
@@ -737,6 +783,55 @@ class TaskRunner:
                 kwargs["context"] = self.context.snapshot()
         return callable_object(*task.args, **kwargs)
 
+    def _run_cancellable_call(
+        self,
+        worker_fn: Callable[[], object],
+        *,
+        task_id: str,
+        timeout_seconds: int | None,
+        on_abort: Callable[[], None] | None = None,
+    ) -> tuple[str, object | None, BaseException | None]:
+        """Run a blocking callable in a daemon thread while polling for cancellation/timeout."""
+        box: dict[str, object] = {}
+
+        def _invoke() -> None:
+            try:
+                box["value"] = worker_fn()
+            except BaseException as exc:  # noqa: BLE001 - propagated to caller
+                box["error"] = exc
+
+        if on_abort is not None and self.register_abort is not None:
+            self.register_abort(on_abort)
+        try:
+            worker = threading.Thread(target=_invoke, daemon=True, name=f"piply-call-{task_id}")
+            worker.start()
+            deadline = None if timeout_seconds is None else time.monotonic() + timeout_seconds
+
+            while worker.is_alive():
+                if self.is_cancelled and self.is_cancelled():
+                    if on_abort is not None:
+                        with suppress(Exception):
+                            on_abort()
+                    worker.join(timeout=0.3)
+                    return "cancelled", None, None
+                if deadline is not None and time.monotonic() >= deadline:
+                    if on_abort is not None:
+                        with suppress(Exception):
+                            on_abort()
+                    worker.join(timeout=0.3)
+                    return "timed_out", None, None
+                worker.join(timeout=0.1)
+
+            if self.is_cancelled and self.is_cancelled():
+                return "cancelled", None, None
+            error = box.get("error")
+            if isinstance(error, BaseException):
+                return "error", None, error
+            return "ok", box.get("value"), None
+        finally:
+            if on_abort is not None and self.unregister_abort is not None:
+                self.unregister_abort(on_abort)
+
     def _run_api_task(self, task: TaskDefinition) -> TaskExecutionResult:
         """Run one API task using urllib and optional bearer auth."""
         headers = dict(task.headers)
@@ -753,28 +848,56 @@ class TaskRunner:
             method=task.method.upper(),
         )
 
-        try:
+        active_response: dict[str, object | None] = {"resp": None}
+
+        def _abort() -> None:
+            resp = active_response.get("resp")
+            if resp is not None:
+                with suppress(Exception):
+                    resp.close()  # type: ignore[attr-defined]
+
+        def _do_request():
             with urllib.request.urlopen(request, timeout=task.timeout_seconds or task.connect_timeout) as response:
+                active_response["resp"] = response
                 payload = response.read().decode("utf-8", errors="replace")
                 status_code = response.getcode()
-                preview = payload[:400] if payload else "<empty>"
-                self.emit(f"Response {status_code}: {preview}", task_id=task.task_id)
-                if self.is_cancelled and self.is_cancelled():
-                    self.emit("Task cancelled.", task_id=task.task_id)
-                    return TaskExecutionResult(status="cancelled")
-                if status_code not in task.expected_status:
-                    message = f"Unexpected status {status_code}. Expected one of {task.expected_status}."
-                    return TaskExecutionResult(status="failed", error=message)
-                return TaskExecutionResult(status="success", exit_code=status_code, output=payload)
-        except urllib.error.HTTPError as exc:
-            body_text = exc.read().decode("utf-8", errors="replace")
-            message = f"HTTPError {exc.code}: {body_text[:400]}"
+                return status_code, payload
+
+        outcome, result, error = self._run_cancellable_call(
+            _do_request,
+            task_id=task.task_id,
+            timeout_seconds=task.timeout_seconds,
+            on_abort=_abort,
+        )
+        if outcome == "cancelled":
+            self.emit("Task cancelled.", task_id=task.task_id)
+            return TaskExecutionResult(status="cancelled")
+        if outcome == "timed_out":
+            message = f"Task timed out after {task.timeout_seconds} seconds."
             self.emit(message, task_id=task.task_id)
-            return TaskExecutionResult(status="failed", exit_code=exc.code, error=message)
-        except urllib.error.URLError as exc:
-            message = f"Request failed: {exc.reason}"
+            return TaskExecutionResult(status="timed_out", exit_code=None, error=message)
+        if isinstance(error, urllib.error.HTTPError):
+            body_text = error.read().decode("utf-8", errors="replace")
+            message = f"HTTPError {error.code}: {body_text[:400]}"
+            self.emit(message, task_id=task.task_id)
+            return TaskExecutionResult(status="failed", exit_code=error.code, error=message)
+        if isinstance(error, urllib.error.URLError):
+            message = f"Request failed: {error.reason}"
             self.emit(message, task_id=task.task_id)
             return TaskExecutionResult(status="failed", error=message)
+        if isinstance(error, BaseException):
+            message = f"Request failed: {error}"
+            self.emit(message, task_id=task.task_id)
+            return TaskExecutionResult(status="failed", error=message)
+
+        assert isinstance(result, tuple)
+        status_code, payload = result
+        preview = payload[:400] if payload else "<empty>"
+        self.emit(f"Response {status_code}: {preview}", task_id=task.task_id)
+        if status_code not in task.expected_status:
+            message = f"Unexpected status {status_code}. Expected one of {task.expected_status}."
+            return TaskExecutionResult(status="failed", error=message)
+        return TaskExecutionResult(status="success", exit_code=status_code, output=payload)
 
     def _run_email_task(self, task: TaskDefinition) -> TaskExecutionResult:
         """Send one email, using central SMTP settings unless the task overrides them."""
@@ -792,24 +915,32 @@ class TaskRunner:
             return TaskExecutionResult(status="failed", error=message)
 
         subject = task.email_subject or "Piply Notification"
-        try:
-            send_message(
+        outcome, _, error = self._run_cancellable_call(
+            lambda: send_message(
                 settings,
                 build_message(settings, to=list(task.email_to), subject=subject, body=task.email_body or ""),
-            )
-            if self.is_cancelled and self.is_cancelled():
-                self.emit("Task cancelled.", task_id=task.task_id)
-                return TaskExecutionResult(status="cancelled")
-            self.emit(f"Email sent to {', '.join(task.email_to)} via {settings.host}.", task_id=task.task_id)
-            return TaskExecutionResult(
-                status="success",
-                exit_code=0,
-                output={"to": list(task.email_to), "subject": subject, "smtp_host": settings.host},
-            )
-        except Exception as exc:
-            message = f"Failed to send email: {exc}"
+            ),
+            task_id=task.task_id,
+            timeout_seconds=task.timeout_seconds,
+        )
+        if outcome == "cancelled":
+            self.emit("Task cancelled.", task_id=task.task_id)
+            return TaskExecutionResult(status="cancelled")
+        if outcome == "timed_out":
+            message = f"Task timed out after {task.timeout_seconds} seconds."
+            self.emit(message, task_id=task.task_id)
+            return TaskExecutionResult(status="timed_out", exit_code=None, error=message)
+        if isinstance(error, BaseException):
+            message = f"Failed to send email: {error}"
             self.emit(message, task_id=task.task_id)
             return TaskExecutionResult(status="failed", error=message)
+
+        self.emit(f"Email sent to {', '.join(task.email_to)} via {settings.host}.", task_id=task.task_id)
+        return TaskExecutionResult(
+            status="success",
+            exit_code=0,
+            output={"to": list(task.email_to), "subject": subject, "smtp_host": settings.host},
+        )
 
     def _run_ssh_task(self, task: TaskDefinition) -> TaskExecutionResult:
         """Run one remote SSH command or connectivity probe."""
@@ -878,7 +1009,6 @@ class TaskRunner:
         target_label = mask_connection_secret(task.connection) or task.connection
         self.emit(f"Executing SQL against {target_label}", task_id=task.task_id)
 
-        box: dict[str, object] = {}
         conn_lock = threading.Lock()
         active_conn: dict[str, object | None] = {"conn": None}
 
@@ -886,42 +1016,29 @@ class TaskRunner:
             with conn_lock:
                 active_conn["conn"] = conn
 
-        def _worker() -> None:
-            try:
-                box["result"] = execute_sql_script(
-                    task.connection,
-                    sql_text,
-                    is_cancelled=self.is_cancelled,
-                    on_connection_open=_track_conn,
-                )
-            except BaseException as exc:  # noqa: BLE001 - reported through TaskExecutionResult
-                box["error"] = exc
+        def _abort_sql() -> None:
+            with conn_lock:
+                self._interrupt_sql_connection(active_conn["conn"])
 
-        worker = threading.Thread(target=_worker, daemon=True, name=f"piply-sql-{task.task_id}")
-        worker.start()
-        deadline = None if task.timeout_seconds is None else time.monotonic() + task.timeout_seconds
-
-        while worker.is_alive():
-            if self.is_cancelled and self.is_cancelled():
-                with conn_lock:
-                    self._interrupt_sql_connection(active_conn["conn"])
-                worker.join(timeout=1.0)
-                self.emit("Task cancelled.", task_id=task.task_id)
-                return TaskExecutionResult(status="cancelled")
-            if deadline is not None and time.monotonic() >= deadline:
-                with conn_lock:
-                    self._interrupt_sql_connection(active_conn["conn"])
-                worker.join(timeout=1.0)
-                message = f"Task timed out after {task.timeout_seconds} seconds."
-                self.emit(message, task_id=task.task_id)
-                return TaskExecutionResult(status="timed_out", exit_code=None, error=message)
-            worker.join(timeout=0.1)
-
-        if self.is_cancelled and self.is_cancelled():
+        outcome, summary, error = self._run_cancellable_call(
+            lambda: execute_sql_script(
+                task.connection,  # type: ignore[arg-type]
+                sql_text,
+                is_cancelled=self.is_cancelled,
+                on_connection_open=_track_conn,
+            ),
+            task_id=task.task_id,
+            timeout_seconds=task.timeout_seconds,
+            on_abort=_abort_sql,
+        )
+        if outcome == "cancelled":
             self.emit("Task cancelled.", task_id=task.task_id)
             return TaskExecutionResult(status="cancelled")
+        if outcome == "timed_out":
+            message = f"Task timed out after {task.timeout_seconds} seconds."
+            self.emit(message, task_id=task.task_id)
+            return TaskExecutionResult(status="timed_out", exit_code=None, error=message)
 
-        error = box.get("error")
         if isinstance(error, InterruptedError):
             self.emit("Task cancelled.", task_id=task.task_id)
             return TaskExecutionResult(status="cancelled")
@@ -930,7 +1047,6 @@ class TaskRunner:
             self.emit(redact_connection_text(_task_traceback(error), task.connection), task_id=task.task_id)
             return TaskExecutionResult(status="failed", error=message)
 
-        summary = box.get("result")
         if not isinstance(summary, dict):
             message = "SQL task completed without a result summary."
             self.emit(message, task_id=task.task_id)

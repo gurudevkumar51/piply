@@ -599,3 +599,232 @@ def test_postgres_unique_violation_helper_detects_23505() -> None:
     assert PostgresDialect.__dict__["is_unique_violation"](object(), _FakePgError()) is True
     assert RunConcurrencyLimitError("p", 1, 1).limit == 1
     assert isinstance(ScheduledRunExistsError("dup"), ValueError)
+
+
+def test_task_status_override_and_permissions_and_active_guards(tmp_path: Path, monkeypatch) -> None:
+    """Manual Mark success/failed validates permissions, active guards, run recalculation, and audit."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    flag = tmp_path / "fail_middle.flag"
+    flag.write_text("1", encoding="utf-8")
+    (workspace / "ops.py").write_text(
+        "\n".join(
+            [
+                "from pathlib import Path",
+                "",
+                "def step_a():",
+                "    return {'from_a': 'ok'}",
+                "",
+                "def step_b(context):",
+                f"    if Path({flag.as_posix()!r}).exists():",
+                "        raise RuntimeError('boom-b')",
+                "    return {'from_b': context['step_a']['from_a']}",
+                "",
+                "def step_c(context):",
+                "    return {'from_c': context['step_b']['from_b']}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    config = tmp_path / "piply.yaml"
+    config.write_text(
+        "\n".join(
+            [
+                'version: "1"',
+                "workspace: workspace",
+                "pipelines:",
+                "  etl:",
+                "    tasks:",
+                "      step_a: {type: python, path: ops.py, function: step_a}",
+                "      step_b: {type: python, path: ops.py, function: step_b, depends_on: [step_a]}",
+                "      step_c: {type: python, path: ops.py, function: step_c, depends_on: [step_b]}",
+                "  single_fail:",
+                "    tasks:",
+                '      only: {type: cli, command: "exit 2"}',
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PIPLY_SCHEDULER_ENABLED", "false")
+
+    with TestClient(create_app(str(config))) as client:
+        service = client.app.state.service
+        service.create_user("root", "root-password", role="admin")
+        service.create_user("viewer", "viewer-password", role="user", permissions={"etl": ["view"]})
+        service.create_user("runner", "runner-password", role="user", permissions={"*": ["run"]})
+        auth_admin = ("root", "root-password")
+        auth_viewer = ("viewer", "viewer-password")
+        auth_runner = ("runner", "runner-password")
+
+        etl_run = service.trigger_pipeline("etl", wait=True)
+        assert etl_run.status == "failed"
+
+        # Viewer lacks `run` permission
+        forbidden = client.post(
+            f"/api/runs/{etl_run.run_id}/tasks/step_b/status",
+            json={"status": "success"},
+            auth=auth_viewer,
+        )
+        assert forbidden.status_code == 403
+
+        # Marking upstream failed/broken step_b as success keeps run non-green while step_c is upstream-skipped
+        ok = client.post(
+            f"/api/runs/{etl_run.run_id}/tasks/step_b/status",
+            json={"status": "success", "reason": "Repaired externally"},
+            auth=auth_runner,
+        )
+        assert ok.status_code == 200
+        assert ok.json()["status"] == "failed"
+        states = {t.task_id: t.status for t in service.store.list_task_runs(etl_run.run_id)}
+        assert states == {"step_a": "success", "step_b": "success", "step_c": "skipped"}
+
+        # Marking step_c as success completes the run as success
+        all_ok = client.post(
+            f"/api/runs/{etl_run.run_id}/tasks/step_c/status",
+            json={"status": "success"},
+            auth=auth_runner,
+        )
+        assert all_ok.status_code == 200
+        assert all_ok.json()["status"] == "success"
+
+        # Marking a task failed flips finished run back to failed
+        flipped = client.post(
+            f"/api/runs/{etl_run.run_id}/tasks/step_a/status",
+            json={"status": "failed", "reason": "Late validation failure"},
+            auth=auth_admin,
+        )
+        assert flipped.status_code == 200
+        assert flipped.json()["status"] == "failed"
+
+        # Verify audit events recorded
+        audits = service.store.list_audit_events(limit=20)
+        actions = [a["action"] for a in audits]
+        assert "task.mark_success" in actions
+        assert "task.mark_failed" in actions
+
+        # Running or unpaused run rejects manual status override with 409 Conflict
+        active_run = service.store.create_run(service.get_pipeline("single_fail"), trigger="manual")
+        assert service.store.mark_task_running(active_run.run_id, "only") is True
+        conflict = client.post(
+            f"/api/runs/{active_run.run_id}/tasks/only/status",
+            json={"status": "success"},
+            auth=auth_admin,
+        )
+        assert conflict.status_code == 409
+        service.store.finish_task_run(active_run.run_id, "only", status="failed", exit_code=2, error="boom")
+        service.store.finish_run(active_run.run_id, status="failed", exit_code=2, error="boom")
+
+
+def test_single_and_downstream_task_run_scopes_and_success_retry(tmp_path: Path, monkeypatch) -> None:
+    """Right-click Run/Re-Run supports single-task, downstream-only, and retry from succeeded task."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    marker_log = tmp_path / "exec.log"
+    (workspace / "ops.py").write_text(
+        "\n".join(
+            [
+                "from pathlib import Path",
+                "",
+                "def _append(msg):",
+                f"    p = Path({marker_log.as_posix()!r})",
+                "    p.write_text((p.read_text() if p.exists() else '') + msg + '\\n')",
+                "",
+                "def step_a():",
+                "    _append('A')",
+                "    return {'v': 10}",
+                "",
+                "def step_b(context):",
+                "    _append('B')",
+                "    return {'v': context['step_a']['v'] + 5}",
+                "",
+                "def step_c(context):",
+                "    _append('C')",
+                "    return {'v': context['step_b']['v'] * 2}",
+                "",
+                "def side_x():",
+                "    _append('X')",
+                "    return {'v': 99}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    config = tmp_path / "piply.yaml"
+    config.write_text(
+        "\n".join(
+            [
+                'version: "1"',
+                "workspace: workspace",
+                "pipelines:",
+                "  dag:",
+                "    max_concurrent_runs: 1",
+                "    tasks:",
+                "      step_a: {type: python, path: ops.py, function: step_a}",
+                "      step_b: {type: python, path: ops.py, function: step_b, depends_on: [step_a]}",
+                "      step_c: {type: python, path: ops.py, function: step_c, depends_on: [step_b]}",
+                "      side_x: {type: python, path: ops.py, function: side_x}",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PIPLY_SCHEDULER_ENABLED", "false")
+
+    with TestClient(create_app(str(config))) as client:
+        service = client.app.state.service
+        full = service.trigger_pipeline("dag", wait=True)
+        assert full.status == "success"
+        marker_log.unlink()
+
+        def _wait_done(run_id: str):
+            for _ in range(80):
+                item = service.store.get_run(run_id)
+                if item and item.status not in {"queued", "running"}:
+                    return item
+                time.sleep(0.1)
+            raise AssertionError("run did not finish")
+
+        # 1. Single-task Re-Run from run detail executes ONLY step_b using step_a output from source run
+        single_resp = client.post(
+            f"/api/runs/{full.run_id}/tasks/step_b/run",
+            json={"scope": "single"},
+        )
+        assert single_resp.status_code == 200
+        single_run = _wait_done(single_resp.json()["id"])
+        assert single_run.status == "success"
+        assert [t.task_id for t in service.store.list_task_runs(single_run.run_id)] == ["step_b"]
+        assert service.get_task_output(single_run.run_id, "step_b").json_value == '{"v": 15}'
+        assert marker_log.read_text().splitlines() == ["B"]
+
+        marker_log.unlink()
+
+        # 2. Downstream Re-Run from run detail runs step_b + step_c (not step_a, not side_x)
+        down_resp = client.post(
+            f"/api/runs/{full.run_id}/tasks/step_b/run",
+            json={"scope": "downstream"},
+        )
+        assert down_resp.status_code == 200
+        down_run = _wait_done(down_resp.json()["id"])
+        assert down_run.status == "success"
+        assert [t.task_id for t in service.store.list_task_runs(down_run.run_id)] == ["step_b", "step_c"]
+        assert service.get_task_output(down_run.run_id, "step_c").json_value == '{"v": 30}'
+        assert marker_log.read_text().splitlines() == ["B", "C"]
+
+        marker_log.unlink()
+
+        # 3. Pipeline endpoint also accepts scope="single" and retry_run allows starting from a succeeded task
+        pipe_single = client.post("/api/pipelines/dag/tasks/step_a/run", json={"scope": "single"})
+        assert pipe_single.status_code == 200
+        pipe_run = _wait_done(pipe_single.json()["id"])
+        assert [t.task_id for t in service.store.list_task_runs(pipe_run.run_id)] == ["step_a"]
+
+        resumed = service.retry_run(full.run_id, mode="resume", task_id="step_b", wait=True)
+        assert resumed.status == "success"
+        resumed_tasks = {t.task_id: t.status for t in service.store.list_task_runs(resumed.run_id)}
+        assert resumed_tasks == {"step_a": "success", "step_b": "success", "step_c": "success", "side_x": "success"}
+
+        # 4. Concurrency admission guard returns 409 Conflict when pipeline is busy
+        blocker = service.store.create_run(service.get_pipeline("dag"), trigger="manual")
+        conflict = client.post(f"/api/runs/{full.run_id}/tasks/step_b/run", json={"scope": "single"})
+        assert conflict.status_code == 409
+        service.store.finish_run(blocker.run_id, status="success")

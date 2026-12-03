@@ -33,8 +33,6 @@ def build_retry_plan(
         previous_task = previous_by_id.get(task_id)
         if previous_task is None:
             raise ValueError(f"Unknown task '{task_id}' for retry selection.")
-        if previous_task.status == "success":
-            raise ValueError("Select a failed, interrupted, or skipped task to retry from the UI.")
 
     if mode == "startover":
         return RetryPlan(
@@ -49,6 +47,8 @@ def build_retry_plan(
         for task in previous_task_runs
         if task.status in {"failed", "timed_out", "cancelled", "interrupted", "skipped", "queued", "running"}
     }
+    if task_id is not None:
+        unresolved.add(task_id)
     if not unresolved:
         raise ValueError("This run does not have unfinished or unsuccessful tasks to resume.")
 

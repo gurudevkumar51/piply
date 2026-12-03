@@ -248,6 +248,9 @@ const dagTasks = {{ dag_tasks|tojson }};
 const latestTaskRunPayloads = {{ latest_task_run_payloads|tojson }};
 let taskStateMap = {{ task_state_map|tojson }};
 let pipelinePageActive = {{ 'true' if pipeline.active_runs > 0 or (pipeline.last_run and pipeline.last_run.status in ['queued', 'running']) else 'false' }};
+let latestRunId = {{ (pipeline.last_run.run_id if pipeline.last_run else none)|tojson }};
+let latestRunStatus = {{ (pipeline.last_run.status if pipeline.last_run else none)|tojson }};
+let latestRunPaused = {{ (pipeline.last_run.paused if pipeline.last_run else false)|tojson }};
 let pipelineDagTasks = dagTasks.map((task) => ({ ...task }));
 let currentLatestTaskRuns = latestTaskRunPayloads.slice();
 let selectedPipelineTaskId = dagTasks.find((task) => task.task_type !== "pipeline")?.task_id || dagTasks[0]?.task_id || null;
@@ -283,9 +286,18 @@ function renderPipelineInspector(taskId) {
         ? `<div class="inspector-section"><div class="small-kicker">Output preview</div><pre class="code-block inspector-code">${escapeHtml(latest.output_preview)}</pre></div>`
         : "";
     const errorBlock = latest?.error ? `<p class="footer-note">${escapeHtml(latest.error)}</p>` : "";
-        const actionButton = isTriggerNode
+    const isRunningTask = statusText === "running";
+    const isTerminalTask = ["success", "failed", "timed_out", "interrupted", "cancelled", "skipped"].includes(statusText);
+    const allowMarkStatus = Boolean(latestRunId) && (latestRunPaused || !["queued", "running"].includes(latestRunStatus || "")) && !isRunningTask;
+    const actionButton = isTriggerNode
         ? `<a class="button secondary" href="/pipelines/${task.task_id.replace("trigger_", "")}">Open downstream pipeline</a>`
         : `<button class="button primary" onclick="triggerTask('${pipelineId}', '${task.task_id}', { scope: document.getElementById('command-override-panel') || document })">Run this task</button>`;
+    const taskMenuParityButtons = isTriggerNode ? "" : `
+        ${!isRunningTask ? `<button class="button secondary" type="button" onclick="runScopedTask('${pipelineId}', '${task.task_id}', { scope: 'single', sourceRunId: ${latestRunId && isTerminalTask ? 'latestRunId' : 'null'}, scopeEl: document.getElementById('command-override-panel') || document })">${isTerminalTask ? "Re-Run" : "Run"}</button>` : ""}
+        ${!isRunningTask ? `<button class="button secondary" type="button" onclick="runScopedTask('${pipelineId}', '${task.task_id}', { scope: 'downstream', sourceRunId: ${latestRunId && isTerminalTask ? 'latestRunId' : 'null'}, scopeEl: document.getElementById('command-override-panel') || document })">${isTerminalTask ? "Re-Run With Downstream" : "Run With Downstream"}</button>` : ""}
+        ${allowMarkStatus && statusText !== "success" ? `<button class="button ghost" type="button" onclick="markPipelineTaskFromUi('${task.task_id}', 'success')">Mark success</button>` : ""}
+        ${allowMarkStatus && statusText !== "failed" ? `<button class="button ghost" type="button" onclick="markPipelineTaskFromUi('${task.task_id}', 'failed')">Mark failed</button>` : ""}
+    `;
     inspector.innerHTML = `
         <div class="inspector-header">
             <div class="detail-label">Task focus</div>
@@ -315,9 +327,20 @@ function renderPipelineInspector(taskId) {
         <div class="card-actions" style="margin-top:16px;">
             ${actionButton}
             ${isTriggerNode ? "" : `<button class="button secondary" type="button" onclick="openPipelineTaskSource('${task.task_id}')">View code</button>`}
+            ${taskMenuParityButtons}
             <button class="button ghost" onclick="copySelectedPipelineTaskCommand()">Copy command</button>
         </div>
     `;
+}
+
+async function markPipelineTaskFromUi(taskId, status) {
+    if (!latestRunId) return;
+    try {
+        await markTaskStatus(latestRunId, taskId, status);
+        await reloadPipelineDetailNow();
+    } catch (error) {
+        alert(error.message);
+    }
 }
 
 function openPipelineTaskSource(taskId) {
@@ -329,6 +352,41 @@ function openPipelineTaskSource(taskId) {
     );
 }
 
+function openPipelineNodeContextMenu(node, meta) {
+    if (node.task_type === "pipeline") {
+        const targetId = node.task_id.replace("trigger_", "");
+        openDagContextMenu(meta, node.title || targetId, targetId, [
+            {
+                label: "Open downstream pipeline",
+                onSelect: () => {
+                    window.location.href = `/pipelines/${encodeURIComponent(targetId)}`;
+                },
+            },
+        ]);
+        return;
+    }
+    focusPipelineTask(node.task_id, false, false);
+    const latest = taskRunMap(currentLatestTaskRuns)[node.task_id];
+    const status = latest?.status || node.status || "queued";
+    const effectiveRunStatus = latestRunPaused && ["queued", "running"].includes(latestRunStatus || "")
+        ? "paused"
+        : latestRunStatus;
+    const allowMarkStatus = Boolean(latestRunId) && (latestRunPaused || !["queued", "running"].includes(latestRunStatus || ""));
+    const items = buildTaskContextMenuItems({
+        pipelineId,
+        taskId: node.task_id,
+        status,
+        runId: latestRunId,
+        runStatus: effectiveRunStatus,
+        allowMarkStatus,
+        useRunEndpoint: false,
+        scopeEl: document.getElementById("command-override-panel") || document,
+        onShowSource: () => openPipelineTaskSource(node.task_id),
+        onAfterMark: reloadPipelineDetailNow,
+    });
+    openDagContextMenu(meta, node.title || node.task_id, node.task_id, items);
+}
+
 function renderPipelineDag() {
     window.renderDagInto(
         "dag-stage",
@@ -338,6 +396,7 @@ function renderPipelineDag() {
             selectedNodeId: selectedPipelineTaskId,
             clickableStatuses: ["queued", "running", "success", "failed", "interrupted", "skipped", "cancelled"],
             onNodeClick: (node, meta) => {
+                closeDagContextMenu();
                 // Clicking the node you are already inspecting closes the panel.
                 const grid = document.getElementById("pipeline-dag-grid");
                 const open = grid && !grid.classList.contains("inspector-collapsed");
@@ -349,12 +408,14 @@ function renderPipelineDag() {
                 openPipelineFocusForNode();
             },
             onNodeDoubleClick: (node) => {
+                closeDagContextMenu();
                 if (node.task_type === "pipeline") {
                     return;
                 }
                 focusPipelineTask(node.task_id, false, false);
                 openPipelineTaskSource(node.task_id);
             },
+            onNodeContextMenu: openPipelineNodeContextMenu,
             defaultLayout: "flow",
         },
     );
@@ -413,22 +474,29 @@ function refreshTaskStatuses(latestTaskRuns) {
     focusPipelineTask(selectedPipelineTaskId || pipelineDagTasks[0]?.task_id || null, false);
 }
 
+async function reloadPipelineDetailNow() {
+    const payload = await piplyRequest(`/api/pipelines/${pipelineId}`);
+    latestRunId = payload.pipeline.last_run ? payload.pipeline.last_run.id : null;
+    latestRunStatus = payload.pipeline.last_run ? payload.pipeline.last_run.status : null;
+    latestRunPaused = Boolean(payload.pipeline.last_run && payload.pipeline.last_run.paused);
+    refreshTaskStatuses(payload.latest_task_runs || []);
+    const resolvedStatus = latestRunStatus || "queued";
+    document.querySelectorAll("[data-last-run-status]").forEach((element) => {
+        element.className = `status-badge ${resolvedStatus}`;
+        element.textContent = payload.pipeline.last_run ? resolvedStatus : "no runs yet";
+    });
+    document.querySelectorAll("[data-next-run-label]").forEach((element) => {
+        element.textContent = payload.pipeline.next_run_label;
+    });
+    pipelinePageActive = payload.pipeline.active_runs > 0 || ["queued", "running"].includes(resolvedStatus);
+}
+
 async function refreshPipelineDetail() {
     if (!pipelinePageActive) {
         return;
     }
     try {
-        const payload = await piplyRequest(`/api/pipelines/${pipelineId}`);
-        refreshTaskStatuses(payload.latest_task_runs || []);
-        const latestRunStatus = payload.pipeline.last_run ? payload.pipeline.last_run.status : "queued";
-        document.querySelectorAll("[data-last-run-status]").forEach((element) => {
-            element.className = `status-badge ${latestRunStatus}`;
-            element.textContent = payload.pipeline.last_run ? latestRunStatus : "no runs yet";
-        });
-        document.querySelectorAll("[data-next-run-label]").forEach((element) => {
-            element.textContent = payload.pipeline.next_run_label;
-        });
-        pipelinePageActive = payload.pipeline.active_runs > 0 || ["queued", "running"].includes(latestRunStatus);
+        await reloadPipelineDetailNow();
     } catch (error) {
         pipelinePageActive = false;
     }
@@ -589,6 +657,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
 document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") {
+        return;
+    }
+    if (closeDagContextMenu()) {
         return;
     }
     const sourceDrawer = document.getElementById("task-source-drawer");

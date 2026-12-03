@@ -65,9 +65,13 @@
 
 {% block scripts %}
 <script>
-const pipelinePayloads = {{ pipeline_payloads|tojson }};
+let pipelinePayloads = {{ pipeline_payloads|tojson }};
 const pipelineGroups = {{ groups|map(attribute='group_id')|list|tojson }};
 const pipelineGroupLabels = {{ groups|map(attribute='label')|list|tojson }};
+const PIPELINES_ACTIVE_REFRESH_MS = 4000;
+const PIPELINES_IDLE_REFRESH_MS = 15000;
+let pipelinesRefreshTimer = null;
+let lastPipelinesSnapshot = JSON.stringify(pipelinePayloads);
 
 let pipelineSort = window.localStorage.getItem("piply:pipeline-sort") || "next";
 let pipelineFilter = window.localStorage.getItem("piply:pipeline-filter") || "all";
@@ -401,9 +405,91 @@ function setPipelineFilter(mode) {
     applyPipelineFilters();
 }
 
+function normalizePipelinePayload(apiItem) {
+    const lastRun = apiItem.last_run || null;
+    return {
+        pipeline_id: apiItem.pipeline_id,
+        title: apiItem.title,
+        description: apiItem.description,
+        group_id: apiItem.group_id || "standalone",
+        template_id: apiItem.template_id,
+        deployment_id: apiItem.deployment_id,
+        tags: Array.isArray(apiItem.tags) ? apiItem.tags : [],
+        alert_summary: apiItem.alert_summary || "",
+        enabled: Boolean(apiItem.enabled),
+        paused: Boolean(apiItem.paused),
+        schedule_text: apiItem.schedule_text,
+        next_run_at: apiItem.next_run_at || null,
+        next_run_label: apiItem.next_run_label,
+        task_count: apiItem.task_count,
+        active_runs: apiItem.active_runs || 0,
+        trigger_targets: Array.isArray(apiItem.trigger_targets) ? apiItem.trigger_targets : [],
+        triggered_by: Array.isArray(apiItem.triggered_by) ? apiItem.triggered_by : [],
+        last_run_status: lastRun ? lastRun.status : null,
+        last_run_id: lastRun ? lastRun.id : null,
+        last_run_at: lastRun ? (lastRun.started_at || lastRun.created_at) : null,
+        last_run_duration_seconds: lastRun ? lastRun.duration_seconds : null,
+        recent_runs: (apiItem.recent_runs || []).map((run) => ({
+            run_id: run.id,
+            status: run.status,
+            trigger: run.trigger,
+            started_at: run.started_at || run.created_at,
+            duration_seconds: run.duration_seconds,
+        })),
+    };
+}
+
+function hasActivePipelineRuns() {
+    return pipelinePayloads.some(
+        (item) => (item.active_runs || 0) > 0 || ["queued", "running"].includes(item.last_run_status || ""),
+    );
+}
+
+function schedulePipelinesRefresh() {
+    window.clearTimeout(pipelinesRefreshTimer);
+    if (document.hidden) {
+        pipelinesRefreshTimer = null;
+        return;
+    }
+    const delay = hasActivePipelineRuns() ? PIPELINES_ACTIVE_REFRESH_MS : PIPELINES_IDLE_REFRESH_MS;
+    pipelinesRefreshTimer = window.setTimeout(refreshPipelineListing, delay);
+}
+
+async function refreshPipelineListing() {
+    if (document.hidden) {
+        return;
+    }
+    try {
+        const items = await piplyRequest("/api/pipelines");
+        if (Array.isArray(items)) {
+            const normalized = items.map(normalizePipelinePayload);
+            const snapshot = JSON.stringify(normalized);
+            if (snapshot !== lastPipelinesSnapshot) {
+                pipelinePayloads = normalized;
+                lastPipelinesSnapshot = snapshot;
+                applyPipelineFilters();
+            }
+        }
+    } catch (error) {
+        /* Retry on the next refresh tick after transient network errors. */
+    } finally {
+        schedulePipelinesRefresh();
+    }
+}
+
+document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+        window.clearTimeout(pipelinesRefreshTimer);
+        pipelinesRefreshTimer = null;
+    } else {
+        refreshPipelineListing();
+    }
+});
+
 document.addEventListener("DOMContentLoaded", () => {
     setPipelineSort(pipelineSort);
     setPipelineFilter(pipelineFilter);
+    schedulePipelinesRefresh();
 });
 </script>
 {% endblock %}

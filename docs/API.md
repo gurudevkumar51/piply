@@ -81,7 +81,7 @@ deduplication returns the original run rather than rejecting a duplicate.
 | Method | Path | Permission | Purpose |
 | --- | --- | --- | --- |
 | `POST` | `/api/pipelines/{id}/run` | `run` | Trigger a manual run |
-| `POST` | `/api/pipelines/{id}/tasks/{task_id}/run` | `run` | Run one task and its dependencies |
+| `POST` | `/api/pipelines/{id}/tasks/{task_id}/run` | `run` | Run a task scoped `upstream` (default), `single`, or `downstream` |
 | `POST` | `/api/pipelines/{id}/chain/{target_id}` | `run` on **both** | Trigger a downstream pipeline with parent context |
 | `GET` | `/api/pipelines/{id}/runtime-inputs` | `run` | What a manual run still needs before it can start |
 
@@ -144,6 +144,8 @@ Runs inherit the permissions of the pipeline that produced them.
 | `GET` | `/api/runs/{run_id}/tasks/{task_id}/source` | `view` | Safe task code, SQL, script, or request preview for this run |
 | `POST` | `/runs/upcoming/run` | `run` | Scoped Runs-page action starting a listed upcoming schedule slot early |
 | `POST` | `/api/runs/{run_id}/tasks/{task_id}/retry` | `run` | Resume from that task |
+| `POST` | `/api/runs/{run_id}/tasks/{task_id}/run` | `run` | Run `single` task or `downstream` from this run's context |
+| `POST` | `/api/runs/{run_id}/tasks/{task_id}/status` | `run` | Manually mark a non-running task as `success` or `failed` |
 | `GET` | `/api/runs/{run_id}/config` | `view` | Runtime configuration snapshot |
 | `GET` | `/api/runs/{run_id}/artifacts` | `view` | Files the run recorded |
 | `GET` | `/api/runs/{run_id}/artifacts/download` | `view` | Download one, `?path=` |

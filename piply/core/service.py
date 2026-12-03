@@ -37,7 +37,7 @@ from .auth import (
     verify_password,
 )
 from .dialects import is_postgres_dsn
-from .graph import upstream_closure
+from .graph import downstream_closure, upstream_closure
 from .loader import discover_config, load_project
 from .mailer import build_message, load_smtp_settings, save_smtp_settings, send_message
 from .models import (
@@ -926,6 +926,11 @@ class PipelineService:
             "run": run,
             "task_runs": task_runs,
             "logs": logs,
+            "task_history": self.store.recent_task_history(
+                run.pipeline_id,
+                per_task_limit=5,
+                exclude_run_id=run.run_id,
+            ),
             "upcoming_runs": self.list_upcoming_runs(run.pipeline_id, count=8),
             "downstream": self.downstream_run_links(run),
             "upstream": self.upstream_run_link(run),
@@ -1510,8 +1515,16 @@ class PipelineService:
             shared = {key: value for key, value in shared.items() if env.get(key) == value}
         return shared
 
-    def _clone_pipeline_for_task(self, pipeline: PipelineDefinition, task_id: str) -> PipelineDefinition:
-        """Build a task-focused pipeline that includes the selected task and its dependencies."""
+    def _clone_pipeline_for_task(
+        self,
+        pipeline: PipelineDefinition,
+        task_id: str,
+        *,
+        scope: str = "upstream",
+    ) -> PipelineDefinition:
+        """Build a task-focused pipeline scoped upstream, single-task, or downstream."""
+        if scope not in {"upstream", "single", "downstream"}:
+            raise ValueError("Task scope must be 'upstream', 'single', or 'downstream'.")
         selected_task_ids = (
             {task_id}
             if task_id in pipeline.tasks
@@ -1519,9 +1532,17 @@ class PipelineService:
         )
         if not selected_task_ids:
             raise KeyError(f"Unknown task '{task_id}' in pipeline '{pipeline.pipeline_id}'")
-        required_ids = upstream_closure(pipeline, selected_task_ids)
+        if scope == "single":
+            required_ids = selected_task_ids
+        elif scope == "downstream":
+            required_ids = downstream_closure(pipeline, selected_task_ids)
+        else:
+            required_ids = upstream_closure(pipeline, selected_task_ids)
         scoped_tasks = {
-            current_task_id: current_task
+            current_task_id: replace(
+                current_task,
+                depends_on=tuple(dep for dep in current_task.depends_on if dep in required_ids),
+            )
             for current_task_id, current_task in pipeline.tasks.items()
             if current_task_id in required_ids
         }
@@ -1532,6 +1553,29 @@ class PipelineService:
             triggers_on_success=(),
             retry_policy=RetryPolicy(),
         )
+
+    def _seed_source_run_context(
+        self,
+        dispatch_context: dict[str, object],
+        pipeline: PipelineDefinition,
+        source_run_id: str,
+    ) -> None:
+        """Restore captured task outputs and mapped aliases from an earlier run."""
+        outputs = self.store.output_context_for_run(source_run_id)
+        dispatch_context.update(outputs)
+        mapped = dispatch_context.get("mapped")
+        mapped_dict = dict(mapped) if isinstance(mapped, dict) else {}
+        for current_id, value in outputs.items():
+            task_def = pipeline.tasks.get(current_id)
+            if task_def is not None and task_def.template_id:
+                dispatch_context.setdefault(task_def.template_id, value)
+                if task_def.entity_key:
+                    template_map = mapped_dict.get(task_def.template_id)
+                    template_dict = dict(template_map) if isinstance(template_map, dict) else {}
+                    template_dict[task_def.entity_key] = value
+                    mapped_dict[task_def.template_id] = template_dict
+        if mapped_dict:
+            dispatch_context["mapped"] = mapped_dict
 
     def _build_run_config(
         self,
@@ -1803,6 +1847,7 @@ class PipelineService:
         task_id: str,
         *,
         trigger: str = "task",
+        scope: str = "upstream",
         wait: bool = False,
         on_log: Callable[[str], None] | None = None,
         command_overrides: dict[str, str] | None = None,
@@ -1812,31 +1857,35 @@ class PipelineService:
         inherited_variables: dict[str, str] | None = None,
         actor: str | None = None,
     ) -> RunRecord:
-        """Create and dispatch one run scoped to a selected task and its dependencies.
+        """Create and dispatch one run scoped to a selected task, its dependencies, or its downstream.
 
-        ``source_run_id`` replays the configuration of an earlier run so a single
-        failed task can be repaired with the variables and environment it was
-        originally given. ``inherited_variables`` supplies values directly, which
-        is how a manual run answers placeholders an upstream would normally fill.
+        ``scope="upstream"`` includes the task and its upstream dependencies;
+        ``scope="single"`` executes only the selected task;
+        ``scope="downstream"`` executes the selected task and its downstream
+        dependents. ``source_run_id`` replays the configuration and captured
+        outputs of an earlier run.
         """
         self._ensure_accepting_new_work()
         self.reconcile_runtime_health()
+        source_run = self.store.get_run(source_run_id) if source_run_id else None
+        if source_run_id and source_run is None:
+            raise KeyError(f"Unknown run '{source_run_id}'")
         replay = self._replay_arguments(source_run_id) if source_run_id else {}
         actor = actor or AUDIT_ACTOR.get() or trigger_actor(trigger)
+        if tenant_id is None and source_run is not None:
+            tenant_id = source_run.tenant_id
         # Explicit values win over a replay: the caller just typed them in.
         merged_variables = dict(replay.get("inherited_variables") or {})
         merged_variables.update(inherited_variables or {})
         inherited_variables = merged_variables or None
         inherited_env = replay.get("inherited_env") or None
         effective_overrides = command_overrides or replay.get("command_overrides") or None
-        pipeline = self._clone_pipeline_for_task(
-            self._clone_pipeline_with_inherited_variables(
-                self.get_pipeline(pipeline_id),
-                inherited_variables,  # type: ignore[arg-type]
-                inherited_env,  # type: ignore[arg-type]
-            ),
-            task_id,
+        full_pipeline = self._clone_pipeline_with_inherited_variables(
+            self.get_pipeline(pipeline_id),
+            inherited_variables,  # type: ignore[arg-type]
+            inherited_env,  # type: ignore[arg-type]
         )
+        pipeline = self._clone_pipeline_for_task(full_pipeline, task_id, scope=scope)
         pipeline = self._clone_pipeline_with_command_overrides(pipeline, effective_overrides)  # type: ignore[arg-type]
         dispatch_context: dict[str, object] = dict(replay.get("context") or {})  # type: ignore[arg-type]
         dispatch_context.update(initial_context or {})
@@ -1845,11 +1894,13 @@ class PipelineService:
             for key, value in pipeline.variables.items():
                 dispatch_context.setdefault(key, value)
         if source_run_id:
-            dispatch_context.update(self.store.output_context_for_run(source_run_id))
+            self._seed_source_run_context(dispatch_context, full_pipeline, source_run_id)
         run = self.store.create_run(
             pipeline,
             trigger=trigger,
             retry_task_id=task_id,
+            parent_run_id=None if source_run is None else source_run.parent_run_id,
+            parent_pipeline_id=None if source_run is None else source_run.parent_pipeline_id,
             tenant_id=tenant_id,
             run_config=self._build_run_config(
                 pipeline,
@@ -1860,6 +1911,8 @@ class PipelineService:
                 inherited_variables=inherited_variables,  # type: ignore[arg-type]
                 inherited_env=inherited_env,  # type: ignore[arg-type]
                 initial_context=dispatch_context,
+                parent_run_id=None if source_run is None else source_run.parent_run_id,
+                parent_pipeline_id=None if source_run is None else source_run.parent_pipeline_id,
                 task_id=task_id,
             ),
             actor=actor,
@@ -2397,7 +2450,7 @@ class PipelineService:
         return self.store.get_run(run_id) or run
 
     def cancel_run(self, run_id: str) -> RunRecord:
-        """Request cancellation for one queued or running run."""
+        """Cancel one queued or running run immediately and terminate active task work."""
         self.reconcile_runtime_health()
         run = self.store.get_run(run_id)
         if run is None:
@@ -2406,46 +2459,58 @@ class PipelineService:
             raise ValueError("Only queued or running runs can be cancelled.")
 
         self.store.append_log(run_id, "Cancellation requested by user.", stream="stderr")
-        self._warn_about_uninterruptible_tasks(run)
-        cancelled = self.engine.cancel(run_id)
-        if run.status == "queued" or not cancelled:
-            self.store.cancel_run(run_id)
+        self.engine.cancel(run_id)
+        self.store.cancel_run(run_id)
         self.record_audit("run.cancel", "run", run_id, detail={"pipeline_id": run.pipeline_id})
         return self.store.get_run(run_id) or run
 
-    def _warn_about_uninterruptible_tasks(self, run: RunRecord) -> None:
-        """Say so when an in-flight task cannot actually be stopped.
+    def mark_task_status(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        status: str,
+        reason: str | None = None,
+        actor: str | None = None,
+    ) -> RunRecord:
+        """Manually mark a non-running task in a run as success or failed."""
+        self.reconcile_runtime_health()
+        run = self.store.get_run(run_id)
+        if run is None:
+            raise KeyError(f"Unknown run '{run_id}'")
 
-        A subprocess is killed with its whole tree, but Python offers no safe way
-        to interrupt a thread, so a `type: python` task using `function:` runs to
-        completion. Leaving that unsaid is why cancelling looks broken: the node
-        keeps its running dot and nothing explains why.
-        """
-        try:
-            pipeline = self.project.pipelines.get(run.pipeline_id)
-            if pipeline is None:
-                return
-            _, task_runs, _ = self.get_run(run.run_id)
-        except Exception:  # noqa: BLE001 - a warning must never break cancelling
-            return
-
-        stuck = [
-            item.task_id
-            for item in task_runs
-            if item.status == "running" and getattr(pipeline.tasks.get(item.task_id), "call", None)
-        ]
-        if not stuck:
-            return
-        self.store.append_log(
-            run.run_id,
-            (
-                f"{', '.join(stuck)} cannot be interrupted: a Python 'function:' task runs in a "
-                "thread, and Python has no safe way to stop one. It will finish first, and the run "
-                "stays 'running' until it does. Use 'type: cli' or a script path to make a task "
-                "cancellable."
-            ),
-            stream="stderr",
+        pipeline = self.project.pipelines.get(run.pipeline_id)
+        allow_failure_map = (
+            {tid: task.allow_failure for tid, task in pipeline.tasks.items()} if pipeline is not None else None
         )
+        updated_run, previous_status, audit_reason = self.store.mark_task_status_override(
+            run_id,
+            task_id,
+            status=status,
+            reason=reason,
+            allow_failure_map=allow_failure_map,
+        )
+        resolved_actor = current_actor(actor)
+        self.store.append_log(
+            run_id,
+            f"Task '{task_id}' manually marked {status} by {resolved_actor}.",
+            task_id=task_id,
+        )
+        self.record_audit(
+            f"task.mark_{status}",
+            "task",
+            f"{run_id}:{task_id}",
+            detail={
+                "run_id": run_id,
+                "task_id": task_id,
+                "pipeline_id": run.pipeline_id,
+                "previous_status": previous_status,
+                "status": status,
+                "reason": audit_reason,
+            },
+            actor=resolved_actor,
+        )
+        return updated_run
 
     def delete_run(self, run_id: str) -> None:
         """Delete one finished run from the runtime store."""
@@ -2596,6 +2661,7 @@ class PipelineService:
         *,
         provided: dict[str, str] | None = None,
         task_id: str | None = None,
+        scope: str = "upstream",
         source_run_id: str | None = None,
     ) -> dict[str, object]:
         """Describe the values a manual run of this pipeline still needs.
@@ -2621,7 +2687,7 @@ class PipelineService:
             replay.get("inherited_env"),  # type: ignore[arg-type]
         )
         if task_id is not None:
-            resolved = self._clone_pipeline_for_task(resolved, task_id)
+            resolved = self._clone_pipeline_for_task(resolved, task_id, scope=scope)
 
         missing = unresolved_placeholders(resolved)
         # A pipeline that something else triggers has an obvious source for these

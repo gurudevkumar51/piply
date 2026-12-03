@@ -36,11 +36,28 @@ class TriggerRunRequest(BaseModel):
     command_overrides: dict[str, str] = Field(default_factory=dict)
     params: dict[str, object] = Field(default_factory=dict)
     tenant_id: str | None = None
+    scope: str = "upstream"
+    source_run_id: str | None = None
     #: Values for `{placeholder}` variables the config does not supply, used
     #: when running a normally-downstream pipeline by hand. They are applied the
     #: same way an upstream pipeline's variables are, so nothing new has to
     #: understand them.
     variables: dict[str, str] = Field(default_factory=dict)
+
+
+class TaskRunActionRequest(BaseModel):
+    """TaskRunActionRequest starts a single-task or downstream run from an existing run."""
+
+    scope: str = "single"
+    command_overrides: dict[str, str] = Field(default_factory=dict)
+    variables: dict[str, str] = Field(default_factory=dict)
+
+
+class TaskStatusOverrideRequest(BaseModel):
+    """TaskStatusOverrideRequest manually transitions a non-running task to success or failed."""
+
+    status: str
+    reason: str | None = None
 
 
 class UpcomingLaunchRequest(BaseModel):
@@ -376,6 +393,8 @@ class PipelineResponse(BaseModel):
     execution_summary: str
     task_count: int
     trigger_targets: list[str]
+    triggered_by: list[str] = Field(default_factory=list)
+    group_id: str = "standalone"
     active_runs: int
     latest_task_states: dict[str, str]
     retry_summary: str
@@ -407,6 +426,12 @@ class PipelineResponse(BaseModel):
             execution_summary=summary.execution_summary,
             task_count=summary.task_count,
             trigger_targets=list(summary.trigger_targets),
+            triggered_by=list(summary.triggered_by),
+            group_id=(
+                f"template:{summary.template_id}"
+                if summary.template_id
+                else (f"tag:{summary.tags[0]}" if summary.tags else "standalone")
+            ),
             active_runs=summary.active_runs,
             latest_task_states=dict(summary.latest_task_states),
             retry_summary=summary.retry_summary,
@@ -518,6 +543,7 @@ class RunDetailResponse(BaseModel):
     upstream: dict[str, object] | None = None
     artifacts: list[dict[str, object]] = Field(default_factory=list)
     has_run_config: bool = False
+    task_history: dict[str, list[dict[str, object]]] = Field(default_factory=dict)
 
 
 class TaskDetailResponse(BaseModel):

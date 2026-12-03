@@ -58,6 +58,10 @@ class ScheduledRunExistsError(ValueError):
     """A scheduled slot was already created by another launcher."""
 
 
+class TaskStateConflictError(ValueError):
+    """Raised when a task cannot transition manually while active or running."""
+
+
 class RunStore:
     """RunStore persists pipeline state and shields the runtime from SQL details."""
 
@@ -960,11 +964,11 @@ class RunStore:
             for row in rows
         ]
 
-    def cancel_run(self, run_id: str, reason: str = "Run cancelled by user.") -> None:
+    def cancel_run(self, run_id: str, reason: str = "Run cancelled by user.") -> bool:
         """Mark one queued or running run as cancelled."""
         now = _to_iso(datetime.now(timezone.utc))
         with self._lock, self._connect() as connection:
-            connection.execute(
+            run_cursor = connection.execute(
                 """
                 UPDATE runs
                 SET status = 'cancelled',
@@ -987,14 +991,124 @@ class RunStore:
                 """,
                 (now, reason, run_id),
             )
-            connection.execute(
-                """
-                INSERT INTO logs (run_id, task_id, created_at, stream, message)
-                VALUES (?, NULL, ?, 'stderr', ?)
-                """,
-                (run_id, now, reason),
-            )
+            if run_cursor.rowcount > 0:
+                connection.execute(
+                    """
+                    INSERT INTO logs (run_id, task_id, created_at, stream, message)
+                    VALUES (?, NULL, ?, 'stderr', ?)
+                    """,
+                    (run_id, now, reason),
+                )
             connection.commit()
+            return run_cursor.rowcount > 0
+
+    def mark_task_status_override(
+        self,
+        run_id: str,
+        task_id: str,
+        *,
+        status: str,
+        reason: str | None = None,
+        allow_failure_map: dict[str, bool] | None = None,
+    ) -> tuple[RunRecord, str, str]:
+        """Manually mark a non-running task as success or failed and recalculate finished run state."""
+        if status not in {"success", "failed"}:
+            raise ValueError("Task status override must be 'success' or 'failed'.")
+
+        now = _to_iso(datetime.now(timezone.utc))
+        clean_reason = reason.strip() if reason and reason.strip() else ""
+        error_value: str | None = None if status == "success" else (clean_reason or "Marked as failed manually.")
+        audit_reason = clean_reason or (
+            "Marked as success manually." if status == "success" else "Marked as failed manually."
+        )
+        exit_code = 0 if status == "success" else 1
+
+        with self._lock, self._connect() as connection:
+            run_row = connection.execute(
+                "SELECT id, status, paused, error FROM runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if run_row is None:
+                raise KeyError(f"Unknown run '{run_id}'")
+
+            task_row = connection.execute(
+                "SELECT status FROM task_runs WHERE run_id = ? AND task_id = ?",
+                (run_id, task_id),
+            ).fetchone()
+            if task_row is None:
+                raise KeyError(f"Unknown task '{task_id}' in run '{run_id}'")
+
+            previous_status = str(task_row["status"])
+            run_status = str(run_row["status"])
+            if previous_status == "running" or (run_status in {"queued", "running"} and not bool(run_row["paused"])):
+                raise TaskStateConflictError(
+                    "Cannot mark task status while the task or an unpaused run is actively executing."
+                )
+
+            cursor = connection.execute(
+                """
+                UPDATE task_runs
+                SET status = ?,
+                    started_at = COALESCE(started_at, ?),
+                    finished_at = ?,
+                    exit_code = ?,
+                    error = ?
+                WHERE run_id = ? AND task_id = ? AND status != 'running'
+                """,
+                (status, now, now, exit_code, error_value, run_id, task_id),
+            )
+            if cursor.rowcount == 0:
+                raise TaskStateConflictError(
+                    "Cannot mark task status while the task or an unpaused run is actively executing."
+                )
+
+            if run_status not in {"queued", "running"}:
+                task_rows = connection.execute(
+                    "SELECT task_id, status, error FROM task_runs WHERE run_id = ?",
+                    (run_id,),
+                ).fetchall()
+                deciding = [row for row in task_rows if not (allow_failure_map or {}).get(str(row["task_id"]), False)]
+                has_failure = any(str(row["status"]) in {"failed", "timed_out"} for row in deciding)
+                has_aborted = any(str(row["status"]) in {"cancelled", "interrupted"} for row in deciding)
+                has_upstream_skip = any(
+                    str(row["status"]) == "skipped" and "upstream" in str(row["error"] or "").lower()
+                    for row in deciding
+                )
+                if has_failure:
+                    next_run_status = "failed"
+                    next_exit_code: int | None = 1
+                    next_error = (
+                        error_value if status == "failed" else (run_row["error"] or "One or more tasks failed.")
+                    )
+                elif has_aborted:
+                    next_run_status = run_status if run_status in {"cancelled", "interrupted"} else "failed"
+                    next_exit_code = None if next_run_status in {"cancelled", "interrupted"} else 1
+                    next_error = run_row["error"]
+                elif has_upstream_skip:
+                    next_run_status = "failed"
+                    next_exit_code = 1
+                    next_error = "Downstream tasks skipped after an earlier upstream failure; ready to resume."
+                else:
+                    next_run_status = "success"
+                    next_exit_code = 0
+                    next_error = None
+
+                connection.execute(
+                    """
+                    UPDATE runs
+                    SET status = ?,
+                        finished_at = COALESCE(finished_at, ?),
+                        exit_code = ?,
+                        error = ?
+                    WHERE id = ?
+                    """,
+                    (next_run_status, now, next_exit_code, next_error, run_id),
+                )
+            connection.commit()
+
+        updated_run = self.get_run(run_id)
+        assert updated_run is not None
+        return updated_run, previous_status, audit_reason
 
     def interrupt_run(
         self,
@@ -1347,6 +1461,71 @@ class RunStore:
                 (run_id,),
             ).fetchall()
         return [self._row_to_task_run(row) for row in rows]
+
+    def recent_task_history(
+        self,
+        pipeline_id: str,
+        *,
+        per_task_limit: int = 5,
+        exclude_run_id: str | None = None,
+    ) -> dict[str, list[dict[str, object]]]:
+        """Return recent run durations and statuses per task for one pipeline."""
+        capped = max(1, per_task_limit)
+        conditions = ["runs.pipeline_id = ?", "task_runs.status != 'queued'"]
+        params: list[object] = [pipeline_id]
+        if exclude_run_id is not None:
+            conditions.append("runs.id != ?")
+            params.append(exclude_run_id)
+        params.append(capped)
+        where_sql = " AND ".join(conditions)
+
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM (
+                    SELECT
+                        task_runs.run_id,
+                        task_runs.task_id,
+                        task_runs.status,
+                        task_runs.started_at,
+                        task_runs.finished_at,
+                        runs.trigger,
+                        runs.created_at,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY task_runs.task_id
+                            ORDER BY COALESCE(runs.started_at, runs.created_at) DESC, runs.id DESC
+                        ) AS recency
+                    FROM task_runs
+                    JOIN runs ON runs.id = task_runs.run_id
+                    WHERE {where_sql}
+                ) AS ranked
+                WHERE ranked.recency <= ?
+                ORDER BY ranked.task_id ASC, ranked.recency ASC
+                """,
+                params,
+            ).fetchall()
+
+        now = datetime.now(timezone.utc)
+        history: dict[str, list[dict[str, object]]] = {}
+        for row in rows:
+            started_at = _from_iso(row["started_at"])
+            finished_at = _from_iso(row["finished_at"])
+            duration_seconds: float | None = None
+            if started_at is not None:
+                end_time = finished_at or (now if str(row["status"]) == "running" else None)
+                if end_time is not None:
+                    duration_seconds = max(0.0, round((end_time - started_at).total_seconds(), 2))
+            timestamp = row["started_at"] or row["created_at"]
+            history.setdefault(str(row["task_id"]), []).append(
+                {
+                    "run_id": str(row["run_id"]),
+                    "status": str(row["status"]),
+                    "duration_seconds": duration_seconds,
+                    "started_at": timestamp,
+                    "trigger": str(row["trigger"]),
+                }
+            )
+        return history
 
     def list_logs(
         self,

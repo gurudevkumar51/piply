@@ -233,6 +233,7 @@ const hasRunConfig = {{ 'true' if has_run_config else 'false' }};
 let active = {{ 'true' if run.status in ['queued', 'running'] else 'false' }};
 let currentRun = initialRun;
 let currentTaskRuns = initialTaskRuns.slice();
+let currentTaskHistory = {{ task_history_payloads|tojson }};
 let currentLogs = initialLogs.slice();
 let currentUpcomingRuns = initialUpcomingRuns.slice();
 let currentDownstream = initialDownstream.slice();
@@ -349,8 +350,25 @@ function renderRunInspector(taskId) {
         return;
     }
     const dependencyText = task.depends_on && task.depends_on.length ? task.depends_on.join(", ") : "none";
+    const isTerminalRun = !["queued", "running"].includes(currentRun.status);
+    const isTerminalTask = ["success", "failed", "timed_out", "interrupted", "cancelled", "skipped"].includes(task.status);
+    const isRunningTask = task.status === "running";
+    const canMarkStatus = (isTerminalRun || currentRun.paused) && !isRunningTask;
     const canRetryFromTask = ["failed", "timed_out", "interrupted", "cancelled"].includes(currentRun.status) && ["failed", "timed_out", "interrupted", "skipped", "cancelled"].includes(task.status);
-    const canRerun = currentRun.status !== "queued" && currentRun.status !== "running";
+    const historyItems = (currentTaskHistory && currentTaskHistory[task.task_id]) || [];
+    const historyBlock = `
+        <div class="inspector-section">
+            <div class="small-kicker">Last 5 runs</div>
+            ${historyItems.length
+                ? `<div class="task-history-strip">${historyItems.map((entry) => `
+                    <a class="task-history-pill"
+                       href="/runs/${escapeHtml(entry.run_id)}"
+                       title="${escapeHtml(`${entry.status} · ${entry.trigger} · ${entry.started_at || ""}`)}">
+                        <span class="task-history-dot ${escapeHtml(entry.status)}"></span>
+                        <span>${escapeHtml(formatDurationSeconds(entry.duration_seconds))}</span>
+                    </a>`).join("")}</div>`
+                : '<div class="muted" style="font-size:0.8rem; margin-top:4px;">No previous runs yet.</div>'}
+        </div>`;
     const outputBlock = task.output_preview
         ? `<div class="inspector-section">
             <div class="output-preview-header">
@@ -381,6 +399,7 @@ function renderRunInspector(taskId) {
             <div class="small-kicker">Dependencies</div>
             <div class="detail-value">${escapeHtml(dependencyText)}</div>
         </div>
+        ${historyBlock}
         <div class="inspector-section">
             <div class="small-kicker">Command or target</div>
             <pre class="code-block inspector-code">${escapeHtml(task.command_preview)}</pre>
@@ -391,8 +410,11 @@ function renderRunInspector(taskId) {
             <button class="button secondary" onclick="filterLogsToTask('${task.task_id}')">Filter logs</button>
             <button class="button secondary" type="button" onclick="openRunTaskSource('${task.task_id}')">View code</button>
             <button class="button ghost" onclick="copySelectedTaskCommand()">Copy command</button>
-            ${canRetryFromTask ? `<button class="button primary" onclick="retryRun(runId, 'resume', '${task.task_id}')">Resume from here</button>` : ""}
-            ${canRerun ? `<button class="button ghost" onclick="retryRun(runId, 'startover')">Re-Run</button>` : ""}
+            ${!isRunningTask ? `<button class="button primary" type="button" onclick="runScopedTask(currentRun.pipeline_id, '${task.task_id}', { scope: 'single', sourceRunId: runId, useRunEndpoint: true })">${isTerminalTask ? "Re-Run" : "Run"}</button>` : ""}
+            ${!isRunningTask ? `<button class="button secondary" type="button" onclick="runScopedTask(currentRun.pipeline_id, '${task.task_id}', { scope: 'downstream', sourceRunId: runId, useRunEndpoint: true })">${isTerminalTask ? "Re-Run With Downstream" : "Run With Downstream"}</button>` : ""}
+            ${canRetryFromTask ? `<button class="button ghost" onclick="retryRun(runId, 'resume', '${task.task_id}')">Resume full run</button>` : ""}
+            ${canMarkStatus && task.status !== "success" ? `<button class="button ghost" type="button" onclick="markRunTaskFromUi('${task.task_id}', 'success')">Mark success</button>` : ""}
+            ${canMarkStatus && task.status !== "failed" ? `<button class="button ghost" type="button" onclick="markRunTaskFromUi('${task.task_id}', 'failed')">Mark failed</button>` : ""}
         </div>
     `;
 }
@@ -469,6 +491,42 @@ function buildGraphNodes(taskRuns) {
     return nodes;
 }
 
+function openRunNodeContextMenu(node, meta) {
+    if (node.task_type === "pipeline") {
+        const downstreamId = node.task_id.replace("downstream::", "");
+        openDagContextMenu(meta, node.title || downstreamId, downstreamId, [
+            { label: "Open downstream pipeline", onSelect: () => openDownstream(downstreamId) },
+        ]);
+        return;
+    }
+    focusRunTask(node.task_id, false, false);
+    const task = currentTaskRuns.find((item) => item.task_id === node.task_id);
+    const status = task ? task.status : node.status;
+    const isActive = ["queued", "running"].includes(currentRun.status);
+    const effectiveRunStatus = isActive && currentRun.paused ? "paused" : currentRun.status;
+    const items = buildTaskContextMenuItems({
+        pipelineId: currentRun.pipeline_id,
+        taskId: node.task_id,
+        status,
+        runId,
+        runStatus: effectiveRunStatus,
+        allowMarkStatus: !isActive || Boolean(currentRun.paused),
+        useRunEndpoint: true,
+        onShowSource: () => openRunTaskSource(node.task_id),
+        onAfterMark: reloadRunDetailNow,
+    });
+    openDagContextMenu(meta, node.title || node.task_id, node.task_id, items);
+}
+
+async function markRunTaskFromUi(taskId, status) {
+    try {
+        await markTaskStatus(runId, taskId, status);
+        await reloadRunDetailNow();
+    } catch (error) {
+        alert(error.message);
+    }
+}
+
 function renderRunGraph(taskRuns) {
     const nodes = buildGraphNodes(taskRuns);
     window.renderDagInto(
@@ -479,6 +537,7 @@ function renderRunGraph(taskRuns) {
             selectedNodeId: selectedRunTaskId,
             clickableStatuses: ["queued", "running", "success", "failed", "timed_out", "interrupted", "skipped", "cancelled", "pending", "-"],
             onNodeClick: (node, meta) => {
+                closeDagContextMenu();
                 if (node.task_type === "pipeline") {
                     openDownstream(node.task_id.replace("downstream::", ""));
                     return;
@@ -497,6 +556,7 @@ function renderRunGraph(taskRuns) {
                 }
             },
             onNodeDoubleClick: (node) => {
+                closeDagContextMenu();
                 if (node.task_type === "pipeline") {
                     openDownstream(node.task_id.replace("downstream::", ""));
                     return;
@@ -504,6 +564,7 @@ function renderRunGraph(taskRuns) {
                 focusRunTask(node.task_id, false, false);
                 openRunTaskSource(node.task_id);
             },
+            onNodeContextMenu: openRunNodeContextMenu,
             defaultLayout: "flow",
         },
     );
@@ -736,28 +797,37 @@ function startDurationTicker() {
     }
 }
 
+function applyRunPayload(payload) {
+    currentRun = payload.run;
+    currentLogs = payload.logs || [];
+    currentUpcomingRuns = payload.upcoming_runs || [];
+    currentDownstream = payload.downstream || [];
+    currentTaskHistory = payload.task_history || {};
+    updateRunHeader(payload.run);
+    renderDownstream(currentDownstream);
+    renderArtifacts(payload.artifacts || []);
+    renderTaskRuns(payload.task_runs || []);
+    renderLogs(currentLogs);
+    renderUpcomingRuns(currentUpcomingRuns);
+    active = payload.run.status === "queued" || payload.run.status === "running";
+    startDurationTicker();
+    if (!active && durationTicker) {
+        clearInterval(durationTicker);
+    }
+}
+
+async function reloadRunDetailNow() {
+    const payload = await piplyRequest(`/api/runs/${runId}`);
+    applyRunPayload(payload);
+}
+
 async function refreshRun() {
     if (!active) {
         return;
     }
 
     try {
-        const payload = await piplyRequest(`/api/runs/${runId}`);
-        currentRun = payload.run;
-        currentLogs = payload.logs || [];
-        currentUpcomingRuns = payload.upcoming_runs || [];
-        currentDownstream = payload.downstream || [];
-        updateRunHeader(payload.run);
-        renderDownstream(currentDownstream);
-        renderArtifacts(payload.artifacts || []);
-        renderTaskRuns(payload.task_runs || []);
-        renderLogs(currentLogs);
-        renderUpcomingRuns(currentUpcomingRuns);
-        active = payload.run.status === "queued" || payload.run.status === "running";
-        startDurationTicker();
-        if (!active && durationTicker) {
-            clearInterval(durationTicker);
-        }
+        await reloadRunDetailNow();
     } catch (error) {
         /* Retry on the next tick after transient connection errors. */
     }
@@ -783,6 +853,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
 document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") {
+        return;
+    }
+    if (closeDagContextMenu()) {
         return;
     }
     const sourceDrawer = document.getElementById("task-source-drawer");

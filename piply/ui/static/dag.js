@@ -169,12 +169,18 @@
 
     viewport.addEventListener("wheel", (event) => {
       event.preventDefault();
+      if (typeof window.closeDagContextMenu === "function") {
+        window.closeDagContextMenu();
+      }
       const delta = event.deltaY < 0 ? 0.08 : -0.08;
       state.scale = Math.max(0.55, Math.min(2.5, Number((state.scale + delta).toFixed(2))));
       redraw();
     }, { passive: false });
 
     viewport.addEventListener("mousedown", (event) => {
+      if (typeof window.closeDagContextMenu === "function" && !event.target.closest("#dag-context-menu")) {
+        window.closeDagContextMenu();
+      }
       if (event.target.closest(".dag-node-group")) {
         return;
       }
@@ -182,6 +188,12 @@
       lastX = event.clientX;
       lastY = event.clientY;
       viewport.classList.add("dragging");
+    });
+
+    viewport.addEventListener("contextmenu", (event) => {
+      if (!event.target.closest(".dag-node-group") && typeof window.closeDagContextMenu === "function") {
+        window.closeDagContextMenu();
+      }
     });
 
     viewport.addEventListener("dblclick", (event) => {
@@ -418,7 +430,8 @@
       const clickable =
         clickableStatuses.includes(node.status) ||
         typeof options.onNodeClick === "function" ||
-        typeof options.onNodeDoubleClick === "function";
+        typeof options.onNodeDoubleClick === "function" ||
+        typeof options.onNodeContextMenu === "function";
       const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
       group.setAttribute(
         "transform",
@@ -512,13 +525,18 @@
       hintNode.setAttribute("y", durationText ? "100" : "88");
       hintNode.setAttribute("class", "dag-hint");
       const canInspectSource = typeof options.onNodeDoubleClick === "function" && node.task_type !== "pipeline";
-      const hintText = canInspectSource
+      const canContextMenu = typeof options.onNodeContextMenu === "function";
+      const hintText = canContextMenu && canInspectSource
         ? isSelected
-          ? "selected | dbl-click code"
-          : "click actions | dbl-click code"
-        : isSelected
-          ? "selected"
-          : "click for actions";
+          ? "selected | dbl-click code | right-click menu"
+          : "click actions | right-click menu"
+        : canInspectSource
+          ? isSelected
+            ? "selected | dbl-click code"
+            : "click actions | dbl-click code"
+          : isSelected
+            ? "selected"
+            : "click for actions";
       group.appendChild(hintNode);
       pendingLabels.push({
         element: hintNode,
@@ -545,6 +563,22 @@
           event.stopPropagation();
           state.selectedNodeId = node.task_id;
           options.onNodeDoubleClick(node, { selectedNodeId: state.selectedNodeId });
+          redraw();
+        });
+      }
+
+      if (typeof options.onNodeContextMenu === "function") {
+        group.style.cursor = "pointer";
+        group.addEventListener("contextmenu", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          state.selectedNodeId = node.task_id;
+          options.onNodeContextMenu(node, {
+            selectedNodeId: state.selectedNodeId,
+            clientX: Number(event.clientX || 0),
+            clientY: Number(event.clientY || 0),
+            event,
+          });
           redraw();
         });
       }

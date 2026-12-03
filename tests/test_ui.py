@@ -673,3 +673,215 @@ def test_the_healthy_pages_do_not_show_the_error_banner(tmp_path: Path) -> None:
         for page in ("/", "/pipelines", "/runs"):
             body = client.get(page).text
             assert 'class="script-error-banner"' not in body, f"{page} ships a visible banner"
+
+
+def test_run_detail_includes_last_5_task_durations_and_context_menu(tmp_path: Path) -> None:
+    """Task focus exposes the last 5 run durations of the selected task plus right-click menu wiring."""
+    config_path = _project(tmp_path, RUN_HISTORY_CONFIG)
+    service = PipelineService(config_path=config_path)
+    run_ids = [service.trigger_pipeline("ok_flow", wait=True).run_id for _ in range(7)]
+
+    with TestClient(create_app(str(config_path))) as client:
+        latest = run_ids[-1]
+        api_payload = client.get(f"/api/runs/{latest}").json()
+        page_html = client.get(f"/runs/{latest}").text
+        pipeline_html = client.get("/pipelines/ok_flow").text
+        pipelines_html = client.get("/pipelines").text
+        pipelines_api = client.get("/api/pipelines").json()
+
+    history = api_payload["task_history"]["main"]
+    assert len(history) == 5
+    assert [entry["run_id"] for entry in history] == list(reversed(run_ids[:-1]))[:5]
+    assert all(entry["duration_seconds"] is not None for entry in history)
+    assert all(entry["status"] == "success" for entry in history)
+
+    assert "Last 5 runs" in page_html
+    assert "onNodeContextMenu" in page_html
+    assert "onNodeContextMenu" in pipeline_html
+    assert "refreshPipelineListing" in pipelines_html
+    assert "normalizePipelinePayload" in pipelines_html
+    by_id = {item["pipeline_id"]: item for item in pipelines_api}
+    assert "group_id" in by_id["ok_flow"]
+    assert "triggered_by" in by_id["ok_flow"]
+
+
+def test_dag_js_context_menu_fires_without_clearing_selection(tmp_path: Path) -> None:
+    """Right-clicking a DAG node triggers onNodeContextMenu and keeps node selected."""
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to test dag.js")
+
+    dag_js = (Path(__file__).resolve().parents[1] / "piply/ui/static/dag.js").read_text(encoding="utf-8")
+    script = f"""
+const vm = require('node:vm');
+const makeEl = (tag) => ({{
+  tagName: tag,
+  children: [],
+  attrs: {{}},
+  style: {{}},
+  dataset: {{}},
+  listeners: {{}},
+  _innerHTML: '',
+  get innerHTML(){{ return this._innerHTML; }},
+  set innerHTML(v){{ this._innerHTML = v; if (v === '') this.children = []; }},
+  classList: {{ add(){{}}, remove(){{}} }},
+  setAttribute(k, v){{ this.attrs[k] = String(v); }},
+  getAttribute(k){{ return this.attrs[k]; }},
+  appendChild(c){{ this.children.push(c); return c; }},
+  insertBefore(c){{ this.children.unshift(c); return c; }},
+  querySelector(sel){{
+    const attr = sel.replace(/^\\[|\\]$/g, '');
+    const match = (el) => {{
+      if (el.attrs && el.attrs[attr] !== undefined) return el;
+      for (const c of (el.children || [])) {{ const found = match(c); if (found) return found; }}
+      return null;
+    }};
+    const found = match(this);
+    if (found) return found;
+    return sel === '[data-dag-toolbar]' ? null : makeEl('button');
+  }},
+  closest(){{ return null; }},
+  getComputedTextLength(){{ return 40; }},
+  addEventListener(name, fn){{ this.listeners[name] = fn; }},
+}});
+const container = makeEl('div');
+container.id = 'stage';
+container.closest = () => container;
+const document = {{
+  fonts: {{ status: 'loaded' }},
+  createElement: makeEl,
+  createElementNS: (_, t) => makeEl(t),
+  getElementById: (id) => (id === 'stage' ? container : null),
+}};
+const window = {{
+  dagre: {{
+    graphlib: {{ Graph: class {{ setGraph(){{}} setDefaultEdgeLabel(){{}} setNode(id, v){{ this[id]={{ x: 100, y: 100, ...v }}; this._n=(this._n||[]); this._n.push(id); }} setEdge(){{}} nodes(){{ return this._n||[]; }} node(id){{ return this[id]; }} edges(){{ return []; }} }} }},
+    layout(){{}},
+  }},
+  addEventListener(){{}},
+}};
+vm.runInNewContext({json.dumps(dag_js)}, {{ window, document, Number, Math, Set, Object }});
+let captured = null;
+window.renderDagInto('stage', [{{ task_id: 'step_a', title: 'Step A', task_type: 'cli', depends_on: [] }}], {{ step_a: 'failed' }}, {{
+  onNodeClick: () => {{}},
+  onNodeContextMenu: (n, meta) => {{ captured = {{ task_id: n.task_id, x: meta.clientX, y: meta.clientY }}; }},
+}});
+function findAll(el, cls, out = []) {{
+  const classText = (el.attrs && el.attrs.class) || el.className || '';
+  if (classText.includes(cls)) out.push(el);
+  for (const c of (el.children || [])) findAll(c, cls, out);
+  return out;
+}}
+const groups = findAll(container, 'dag-node-group');
+groups[0].listeners.contextmenu({{ preventDefault(){{}}, stopPropagation(){{}}, clientX: 240, clientY: 180 }});
+console.log(JSON.stringify({{ captured, selected: container._dagState.selectedNodeId }}));
+"""
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=20)
+    assert json.loads(proc.stdout) == {
+        "captured": {"task_id": "step_a", "x": 240, "y": 180},
+        "selected": "step_a",
+    }
+
+
+def test_app_js_context_menu_items_and_viewport_clamping() -> None:
+    """buildTaskContextMenuItems renders all 4 options (single + downstream) with accurate labels/disabled states."""
+    import json
+    import shutil
+    import subprocess
+
+    import pytest
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to test app.js")
+
+    app_js = (Path(__file__).resolve().parents[1] / "piply/ui/static/app.js").read_text(encoding="utf-8")
+    script = f"""
+const vm = require('node:vm');
+const created = [];
+const makeEl = (tag) => ({{
+  tagName: tag,
+  id: '',
+  className: '',
+  children: [],
+  attrs: {{}},
+  style: {{}},
+  textContent: '',
+  disabled: false,
+  hidden: false,
+  listeners: {{}},
+  _innerHTML: '',
+  get innerHTML(){{ return this._innerHTML; }},
+  set innerHTML(v){{ this._innerHTML = v; if (v === '') this.children = []; }},
+  setAttribute(k, v){{ this.attrs[k] = String(v); }},
+  appendChild(c){{ this.children.push(c); return c; }},
+  getBoundingClientRect(){{ return {{ width: 240, height: 220 }}; }},
+  addEventListener(n, fn){{ this.listeners[n] = fn; }},
+  closest(){{ return null; }},
+}});
+const body = makeEl('body');
+body.appendChild = (c) => {{ created.push(c); return c; }};
+const document = {{
+  body,
+  createElement: makeEl,
+  getElementById: (id) => created.find((el) => el.id === id) || null,
+  addEventListener(){{}},
+  querySelectorAll(){{ return []; }},
+}};
+const window = {{ innerWidth: 400, innerHeight: 300, addEventListener(){{}} }};
+vm.runInNewContext({json.dumps(app_js)}, {{
+  window, document, navigator: {{}}, fetch: async () => ({{ ok: true, json: async () => ({{}}) }}),
+  URLSearchParams, Number, Math, String, Array, Boolean, JSON,
+}});
+const failedItems = window.buildTaskContextMenuItems({{
+  pipelineId: 'dag', taskId: 'step_b', status: 'failed', runId: 'r1', runStatus: 'failed',
+  allowMarkStatus: true, onShowSource: () => {{}},
+}});
+window.openDagContextMenu({{ clientX: 390, clientY: 290 }}, 'Step B', 'step_b', failedItems);
+const menu = created[0];
+const buttons = menu.children.filter((c) => c.tagName === 'button').map((b) => ({{
+  label: b.textContent, disabled: Boolean(b.disabled),
+}}));
+const queuedNoRun = window.buildTaskContextMenuItems({{
+  pipelineId: 'dag', taskId: 'step_a', status: 'queued', runId: null, runStatus: null,
+  allowMarkStatus: false, onShowSource: () => {{}},
+}}).filter((i) => !i.divider).map((i) => ({{ label: i.label, disabled: Boolean(i.disabled) }}));
+const runningItems = window.buildTaskContextMenuItems({{
+  pipelineId: 'dag', taskId: 'step_a', status: 'running', runId: 'r2', runStatus: 'running',
+  allowMarkStatus: false, onShowSource: () => {{}},
+}}).filter((i) => !i.divider).map((i) => ({{ label: i.label, disabled: Boolean(i.disabled) }}));
+const closed = window.closeDagContextMenu();
+console.log(JSON.stringify({{ buttons, left: menu.style.left, top: menu.style.top, queuedNoRun, runningItems, closed }}));
+"""
+    proc = subprocess.run([node, "-e", script], capture_output=True, text=True, check=True, timeout=20)
+    data = json.loads(proc.stdout)
+    assert data["buttons"] == [
+        {"label": "Show task source", "disabled": False},
+        {"label": "Re-Run", "disabled": False},
+        {"label": "Re-Run With Downstream", "disabled": False},
+        {"label": "Mark success", "disabled": False},
+        {"label": "Mark failed", "disabled": True},
+    ]
+    assert data["left"] == "152px"
+    assert data["top"] == "72px"
+    assert data["queuedNoRun"] == [
+        {"label": "Show task source", "disabled": False},
+        {"label": "Run", "disabled": False},
+        {"label": "Run With Downstream", "disabled": False},
+        {"label": "Mark success", "disabled": True},
+        {"label": "Mark failed", "disabled": True},
+    ]
+    assert data["runningItems"] == [
+        {"label": "Show task source", "disabled": False},
+        {"label": "Run", "disabled": True},
+        {"label": "Run With Downstream", "disabled": True},
+        {"label": "Mark success", "disabled": True},
+        {"label": "Mark failed", "disabled": True},
+    ]
+    assert data["closed"] is True

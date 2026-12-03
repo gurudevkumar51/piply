@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import threading
 import traceback
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 
 from piply.core.artifacts import collect_task_artifacts
 from piply.core.conditions import ConditionError, evaluate_boolean
@@ -42,6 +44,7 @@ class LocalEngine(BaseEngine):
         self._threads: dict[str, threading.Thread] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._active_processes: dict[str, set[object]] = {}
+        self._active_aborts: dict[str, set[Callable[[], None]]] = {}
         self._lock = threading.Lock()
         self.heartbeat_interval_seconds = max(2, heartbeat_interval_seconds)
 
@@ -63,6 +66,7 @@ class LocalEngine(BaseEngine):
         with self._lock:
             self._cancel_events[run.run_id] = threading.Event()
             self._active_processes[run.run_id] = set()
+            self._active_aborts[run.run_id] = set()
         if wait:
             self._execute(
                 pipeline,
@@ -118,6 +122,8 @@ class LocalEngine(BaseEngine):
             is_cancelled=cancel_event.is_set,
             register_process=lambda process: self._register_process(run_id, process),
             unregister_process=lambda process: self._unregister_process(run_id, process),
+            register_abort=lambda callback: self._register_abort(run_id, callback),
+            unregister_abort=lambda callback: self._unregister_abort(run_id, callback),
             context=context,
         )
         heartbeat = RunHeartbeat(store, run_id, self.heartbeat_interval_seconds)
@@ -233,6 +239,7 @@ class LocalEngine(BaseEngine):
                 self._threads.pop(run_id, None)
                 self._cancel_events.pop(run_id, None)
                 self._active_processes.pop(run_id, None)
+                self._active_aborts.pop(run_id, None)
 
     def _start_pipeline_watchdog(
         self,
@@ -309,7 +316,8 @@ class LocalEngine(BaseEngine):
         in_flight: dict[Future[TaskExecutionResult], TaskDefinition] = {}
         index_by_task_id = {task.task_id: index for index, task in enumerate(topological_order(pipeline))}
 
-        with ThreadPoolExecutor(max_workers=pipeline.max_parallel_tasks) as executor:
+        executor = ThreadPoolExecutor(max_workers=pipeline.max_parallel_tasks)
+        try:
             while pending or in_flight:
                 if cancel_event.is_set():
                     for task_id in list(pending):
@@ -392,7 +400,7 @@ class LocalEngine(BaseEngine):
                 if not in_flight:
                     continue
 
-                done, _ = wait(list(in_flight.keys()), return_when=FIRST_COMPLETED)
+                done, _ = wait(list(in_flight.keys()), timeout=0.1, return_when=FIRST_COMPLETED)
                 for future in done:
                     task = in_flight.pop(future)
                     result = future.result()
@@ -409,6 +417,27 @@ class LocalEngine(BaseEngine):
                         first_error = result.error or f"Task {task.task_id} failed"
                     if result.status == "timed_out" and first_error is None:
                         first_error = result.error or f"Task {task.task_id} timed out"
+                if cancel_event.is_set() and not in_flight:
+                    break
+                if cancel_event.is_set() and all(not future.done() for future in in_flight):
+                    # Wait briefly for killed subprocess workers to finish draining logs,
+                    # then detach any remaining blocked worker threads cleanly.
+                    extra_done, _ = wait(list(in_flight.keys()), timeout=0.3, return_when=FIRST_COMPLETED)
+                    for future in extra_done:
+                        task = in_flight.pop(future)
+                        result = future.result()
+                        store.finish_task_run(
+                            run_id,
+                            task.task_id,
+                            status=result.status,
+                            exit_code=result.exit_code,
+                            error=result.error,
+                        )
+                        task_statuses[task.task_id] = result.status
+                    if cancel_event.is_set():
+                        break
+        finally:
+            executor.shutdown(wait=not cancel_event.is_set(), cancel_futures=cancel_event.is_set())
 
         return first_error
 
@@ -592,6 +621,22 @@ class LocalEngine(BaseEngine):
             if not run.paused:
                 task_run = next((item for item in store.list_task_runs(run_id) if item.task_id == task.task_id), None)
                 if task_run is None or task_run.status != "queued":
+                    if task_run is not None and task_run.status in {
+                        "success",
+                        "failed",
+                        "timed_out",
+                        "interrupted",
+                        "skipped",
+                    }:
+                        runner.emit(
+                            f"Task skipped execution because status was already marked '{task_run.status}'.",
+                            task_id=task.task_id,
+                        )
+                        return TaskExecutionResult(
+                            status=task_run.status,
+                            exit_code=task_run.exit_code,
+                            error=task_run.error,
+                        )
                     return TaskExecutionResult(status="cancelled", exit_code=None, error="Task is no longer queued.")
                 # Resume may have opened the gate between the failed claim and
                 # this read. Retry the claim rather than discarding queued work.
@@ -680,8 +725,12 @@ class LocalEngine(BaseEngine):
         task_statuses: dict[str, str],
     ) -> None:
         """Mark any not-yet-finished tasks as cancelled after a run cancellation."""
+        persisted = {item.task_id: item.status for item in store.list_task_runs(run_id)}
         for task in pipeline.tasks.values():
             if task.task_id not in task_statuses:
+                if persisted.get(task.task_id) not in {None, "queued", "running"}:
+                    task_statuses[task.task_id] = str(persisted[task.task_id])
+                    continue
                 result = self._cancel_task(
                     task,
                     run_id,
@@ -701,20 +750,34 @@ class LocalEngine(BaseEngine):
         with self._lock:
             self._active_processes.setdefault(run_id, set()).discard(process)
 
+    def _register_abort(self, run_id: str, callback: Callable[[], None]) -> None:
+        """Track one active connection/IO abort callback for immediate cancellation."""
+        with self._lock:
+            self._active_aborts.setdefault(run_id, set()).add(callback)
+
+    def _unregister_abort(self, run_id: str, callback: Callable[[], None]) -> None:
+        """Stop tracking an abort callback after its call completes."""
+        with self._lock:
+            self._active_aborts.setdefault(run_id, set()).discard(callback)
+
     def cancel(self, run_id: str) -> bool:
-        """Request cancellation for one running pipeline."""
+        """Request immediate cancellation for one running pipeline."""
         with self._lock:
             cancel_event = self._cancel_events.get(run_id)
             processes = list(self._active_processes.get(run_id, set()))
+            aborts = list(self._active_aborts.get(run_id, set()))
         if cancel_event is None:
             return False
 
         cancel_event.set()
+        for callback in aborts:
+            with suppress(Exception):
+                callback()
         for process in processes:
             try:
                 if hasattr(process, "poll"):
-                    # The whole tree: a CLI task runs through a shell, so
-                    # signalling only the shell leaves the real work running.
+                    # The whole tree: tasks run through subprocesses/shells, so
+                    # signalling only the root process leaves real work running.
                     terminate_process_tree(process)
             except Exception:  # noqa: BLE001 - one stubborn process must not stop the rest
                 continue

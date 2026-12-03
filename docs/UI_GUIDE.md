@@ -59,7 +59,8 @@ An Airflow-style listing rather than a wall of cards.
 
 **Rows** show a status dot, the title and id, deployment/tag chips, upstream
 (`←`) and downstream (`→`) pipelines, the last five runs, schedule, last run,
-next run, task count, and state.
+next run, task count, and state. Active rows poll `/api/pipelines` automatically
+so status dots and the last-five-run dots update live when runs finish or fail.
 
 **Run history dots** — the last five runs, oldest on the left, newest on the
 right, coloured by status. Each dot is a link: click it to open that run. Hover
@@ -187,7 +188,10 @@ dependencies, and the resolved command, plus actions — run just that task, cop
 the command, view full code, or filter the logs to it. Double-clicking any task
 node opens a source viewer drawer showing the task's SQL (`query` or `.sql`
 file), Python script or callable source, CLI script or command, or sanitized
-HTTP request (`method`, URL, masked headers, and body).
+HTTP request (`method`, URL, masked headers, and body). Right-clicking any task
+node opens a context menu with **Show task source**, **Run** / **Re-Run** (that
+task only), **Run With Downstream** / **Re-Run With Downstream**, **Mark success**,
+and **Mark failed**.
 
 Three ways to close it, whichever is nearest to hand:
 
@@ -328,8 +332,11 @@ everything outside the selected node's lineage. The graph keeps a usable height
 on narrow screens instead of collapsing.
 
 **Task focus** — the side panel for the selected task: type, status, duration,
-log count, dependencies, command, output preview, and the actions *Filter logs*,
-*Copy command*, *Resume from here*, and *Re-Run*.
+**Last 5 runs** duration pills (colour-coded and linked to those runs), log
+count, dependencies, command, output preview, and quick actions (*Filter logs*,
+*View code*, *Copy command*, *Run*/*Re-Run*, *Run*/*Re-Run With Downstream*,
+*Mark success*, *Mark failed*, and *Resume full run*). Right-clicking a node on
+the graph exposes the same actions directly.
 
 **Downstream pipelines** — a table of triggered pipelines with status, start
 time, and task counts.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
-from piply.api.auth import get_service, require_permission, visible_pipelines
+from piply.api.auth import get_service, require_admin, require_permission, resolve_user, visible_pipelines
 from piply.api.schemas import (
     LogResponse,
     RetryRequest,
@@ -12,11 +12,13 @@ from piply.api.schemas import (
     RunResponse,
     TaskDetailResponse,
     TaskOutputResponse,
+    TaskRunActionRequest,
     TaskRunResponse,
     TaskSourceResponse,
+    TaskStatusOverrideRequest,
     UpcomingRunResponse,
 )
-from piply.core.store import RunConcurrencyLimitError
+from piply.core.store import RunConcurrencyLimitError, TaskStateConflictError
 
 router = APIRouter(prefix="/api/runs", tags=["runs"])
 
@@ -65,6 +67,7 @@ def get_run(request: Request, run_id: str) -> RunDetailResponse:
         upstream=payload["upstream"],
         artifacts=payload["artifacts"],
         has_run_config=bool(payload["has_run_config"]),
+        task_history=payload["task_history"],
     )
 
 
@@ -164,8 +167,15 @@ def retry_task_from_run(request: Request, run_id: str, task_id: str) -> RunRespo
     """Resume a failed run from a selected task."""
     _guard_run(request, run_id, "run")
     service = get_service(request)
+    user = resolve_user(request)
     try:
-        run = service.retry_run(run_id, mode="resume", task_id=task_id, wait=False)
+        run = service.retry_run(
+            run_id,
+            mode="resume",
+            task_id=task_id,
+            wait=False,
+            actor=None if user is None else user.username,
+        )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except RunConcurrencyLimitError as exc:
@@ -173,6 +183,77 @@ def retry_task_from_run(request: Request, run_id: str, task_id: str) -> RunRespo
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return RunResponse.from_record(run)
+
+
+@router.post("/{run_id}/tasks/{task_id}/run", response_model=RunResponse)
+def run_task_from_run(
+    request: Request,
+    run_id: str,
+    task_id: str,
+    payload: TaskRunActionRequest | None = None,
+) -> RunResponse:
+    """Run only this task or this task plus downstream tasks using a prior run's context."""
+    run = _guard_run(request, run_id, "run")
+    if payload is not None and payload.command_overrides:
+        require_admin(request, "Only administrators can override task commands.")
+    service = get_service(request)
+    user = resolve_user(request)
+    scope = payload.scope if payload is not None else "single"
+    if scope not in {"single", "downstream"}:
+        raise HTTPException(status_code=400, detail="scope must be 'single' or 'downstream'")
+    variables = None
+    if payload is not None and payload.variables:
+        try:
+            variables = service.validate_runtime_inputs(payload.variables)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        launched = service.trigger_task(
+            run.pipeline_id,
+            task_id,
+            trigger="task",
+            scope=scope,
+            wait=False,
+            command_overrides=(payload.command_overrides if payload is not None else None),
+            source_run_id=run_id,
+            inherited_variables=variables,
+            actor=None if user is None else user.username,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except RunConcurrencyLimitError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return RunResponse.from_record(launched)
+
+
+@router.post("/{run_id}/tasks/{task_id}/status", response_model=RunResponse)
+def mark_run_task_status(
+    request: Request,
+    run_id: str,
+    task_id: str,
+    payload: TaskStatusOverrideRequest,
+) -> RunResponse:
+    """Manually mark a non-running task in a run as success or failed."""
+    _guard_run(request, run_id, "run")
+    service = get_service(request)
+    user = resolve_user(request)
+    try:
+        updated = service.mark_task_status(
+            run_id,
+            task_id,
+            status=payload.status,
+            reason=payload.reason,
+            actor=None if user is None else user.username,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except TaskStateConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return RunResponse.from_record(updated)
 
 
 @router.post("/{run_id}/cancel", response_model=RunResponse)

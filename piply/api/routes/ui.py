@@ -471,6 +471,7 @@ def run_detail_page(request: Request, run_id: str) -> HTMLResponse:
             "task_runs": task_runs,
             "dag_tasks": dag_tasks,
             "task_run_payloads": task_run_payloads,
+            "task_history_payloads": payload["task_history"],
             "logs": logs,
             "log_payloads": log_payloads,
             "upcoming_runs": payload["upcoming_runs"],

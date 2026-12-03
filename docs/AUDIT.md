@@ -19,6 +19,7 @@ target id, and a JSON detail summary.
 | `run.create` | New run; pipeline, trigger, scheduled slot (`scheduled_for` / `early_launch`), selected task, parent run |
 | `run.retry` | Retry run; original run, retry mode, selected task |
 | `run.pause`, `run.resume`, `run.cancel`, `run.delete` | Run and pipeline id |
+| `task.mark_success`, `task.mark_failed` | Manual task status override; run id, task id, previous/new status, reason |
 | `pipeline.pause`, `pipeline.resume`, `pipeline.delete` | Pipeline id |
 | `schedule.backfill` | Pipeline, window, number of slots queued |
 | `user.create`, `user.update`, `user.delete` | Account, role/active changes, password-change flag |
